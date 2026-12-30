@@ -1,0 +1,32 @@
+{
+  "nodes": [
+    { "label": "Customer",
+      "properties": {
+        "customerId": { "type": "long", "required": true },
+        "name":       { "type": "string" },
+        "age":        { "type": "long" }
+      }
+    },
+    { "label": "ProductGroup", "dimension": true,
+      "properties": {
+        "productId": { "type": "long", "required": true },
+        "name":      { "type": "string" }
+      }
+    },
+    { "label": "Summary",
+      "owner": { "type": "HAS_SUMMARY", "from": "Customer" },
+      "_comment": "unique per (customer, productGroup); reached only via its Customer, never looked up directly -> not indexed",
+      "properties": {
+        "numPurchases": { "type": "long" },
+        "avgPrice":     { "type": "double" }
+      }
+    }
+  ],
+
+  "relationships": [
+    { "type": "HAS_SUMMARY", "startLabel": "Customer", "endLabel": "Summary",
+      "shape": "chain", "cardinality": "unique_pair" },
+    { "type": "FOR_PRODUCT_GROUP", "startLabel": "Summary", "endLabel": "ProductGroup",
+      "shape": "hub_dimension", "hotSide": "end", "cardinality": "unique_pair" }
+  ]
+}

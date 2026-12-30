@@ -1,0 +1,166 @@
+# Full 1e9-row load of the customer/product-group dataset into Neo4j Aura.
+#
+#   (Customer)-[:HAS_SUMMARY]->(Summary)-[:FOR_PRODUCT_GROUP]->(ProductGroup)
+#
+#   Customer          1,000,000 nodes      from cpg_jsonl/customer/
+#   ProductGroup         10,000 nodes      from cpg_jsonl/productgroup/
+#   Summary       1,000,000,000 nodes  ]
+#   HAS_SUMMARY   1,000,000,000 rels   ]-- all three from cp.csv, in ONE pass
+#   FOR_PRODUCT_GROUP 1,000,000,000 rels ]
+#
+# FILL IN: [neo4j].uri, and export NEO4J_AUTH='neo4j:<password>'
+#
+# ---------------------------------------------------------------------------
+# READ FIRST
+# ---------------------------------------------------------------------------
+#
+# 1. THE ROUTING WARNING IS EXPECTED AND HARMLESS HERE.
+#    neo4rs 0.8.1 logs "This driver does not yet implement client-side
+#    routing" on any neo4j:// or neo4j+s:// URI. Inspecting it: there is no
+#    ROUTE message machinery at all — the routing context is only carried in
+#    HELLO, and the driver opens a direct Bolt connection to the host in the
+#    URI. Against Aura's single-database, single-primary endpoint that is
+#    exactly the right behaviour. Ignore the warning.
+#
+# 2. RUN THE WRITER IN THE SAME CLOUD REGION AS AURA. Not from a laptop.
+#    This is ~100,000 batches; at 30 ms of extra round-trip each that is an
+#    extra ~50 minutes of pure waiting, and a domestic connection will drop
+#    somewhere in a multi-hour run.
+#
+# 3. SIZE FOR STORAGE, NOT RAM. Measured record arithmetic for 1e9 rows:
+#         node records          ~15 GB
+#         property records      ~82 GB   (numPurchases + avgPrice)
+#         relationship records  ~68 GB   (2e9 relationships)
+#         ------------------------------
+#         ~165 GB + transaction logs + headroom  ->  provision ~250 GB
+#    Page cache matters less than it looks for *this* shape: the only random
+#    reads are the 1.01M Customer and 10k ProductGroup records and their
+#    relationship-group records — a hot set of a few hundred MB. The billion
+#    Summary nodes are written once and never read back during the load.
+#    Confirm current Aura tier storage limits before committing.
+
+[run]
+name  = "cpg-aura-full"
+model = "model.json"
+
+[neo4j]
+# Aura gives you neo4j+s://<id>.databases.neo4j.io — use it as-is.
+# The driver's routing warning is expected and harmless; see note 1 above.
+uri      = "neo4j+s://CHANGEME.databases.neo4j.io"
+# Aura exposes exactly one database, always called "neo4j".
+database = "neo4j"
+# export NEO4J_AUTH='neo4j:<password>' — never put it in this file, it is
+# checked into version control alongside the data model.
+auth_env = "NEO4J_AUTH"
+# Keep below the instance's connection limit; smaller tiers cap lower.
+max_connections = 48
+
+[concurrency]
+# 24 — tested against the target Aura instance (31 GB heap) with no heap
+# pressure. Only node_workers matters for this dataset: the whole load is one
+# bridge node phase, with no separate relationship phase.
+#
+# MORE IS NOT AUTOMATICALLY FASTER. Measured on a small local server
+# (1 GiB heap, 512 MB page cache), 2M real rows, batch 10000:
+#
+#     workers   rows/s    entities/s
+#        4      105,263     315,789
+#        8      111,111     333,333   <- peak
+#       16       83,333     249,999   <- degraded
+#
+# That curve is dominated by that server's limits and should not transfer to a
+# 31 GB instance, but it does show the knob can go the wrong way. If you raise
+# this to 32, measure it against 24 on a slice rather than assuming.
+#
+# The interaction to watch: in-flight transaction state is roughly
+# workers x batch_rows x 3 entities. At 24 x 10000 that is ~720k entities in
+# flight. If a smaller instance reports MemoryPoolOutOfMemoryError, lower
+# node_batch_rows rather than node_workers — it keeps latency hiding while
+# shrinking the memory footprint.
+node_workers = 24
+rel_workers  = 8
+
+[batching]
+# 10k rows = 1 node + 2 relationships each = ~30k entities per transaction.
+# That sized comfortably on a 716 MiB local transaction limit, so it has room
+# on any Aura tier large enough to hold this dataset. Raise toward 20k only if
+# throughput is clearly round-trip-bound and no memory errors appear.
+node_batch_rows = 10000
+rel_batch_rows  = 10000
+
+[storage]
+# control_db MUST be on local disk. SQLite needs POSIX locking and real fsync;
+# an object-storage or network mount gives neither, and this file is what makes
+# the run resumable.
+control_db   = "state-aura/control.sqlite"
+# Only ~1.01M entries: bridge nodes never enter the map. That is what makes a
+# billion-row load fit in ~0.1 GB instead of ~100 GB.
+id_map       = "state-aura/idmap.tsv"
+resolved_dir = "state-aura/resolved"
+
+[safety]
+ledger = true
+# Bridge nodes need no id-map entry, so the marker never has to carry ids.
+ledger_store_ids = false
+ledger_sweep_every = 200
+# Set true ONLY if the writer runs somewhere with ephemeral disk (a container
+# with no persistent volume). It makes the Neo4j ledger the durable record at
+# the cost of ~1 extra index seek per batch and a ledger that grows with the
+# run. With a normal VM and a persistent disk, leave it false.
+recover_from_ledger = false
+on_dangling_rel = "reject"
+max_retries     = 5
+# Generous: Aura does maintenance and failovers, and a multi-hour load should
+# wait one out rather than abandon the run. Unreachability does not consume
+# max_retries — see PLAN.md §4, Resilience.
+unavailable_window = "60m"
+probe_interval     = "15s"
+
+# ---------------------------------------------------------------------------
+# Endpoint labels — load first (wave 0), populating the id map.
+# ---------------------------------------------------------------------------
+
+[[nodes]]
+label    = "Customer"
+files    = ["cpg_jsonl/customer/*.jsonl"]
+# The application's real primary key, inside `properties`. Used by
+# `finalize --create-indexes`; not needed during the load itself.
+pk_field = "customerId"
+
+[[nodes]]
+label    = "ProductGroup"
+files    = ["cpg_jsonl/productgroup/*.jsonl"]
+pk_field = "productId"
+
+# ---------------------------------------------------------------------------
+# The bridge label — wave 1, after the id map is populated.
+#
+# Reads the 18 GB source CSV directly. Converting it to JSONL first would
+# produce ~286 GB of intermediate files for no benefit.
+# ---------------------------------------------------------------------------
+
+[[nodes]]
+label  = "Summary"
+files  = ["customer_product_group/cp.csv"]
+format = "csv"
+# No pk_field: Summary is reached by traversing from its Customer and is never
+# looked up directly, so it is deliberately left unindexed. On this dataset
+# that is 1e9 of the 1.00101e9 nodes — indexing them would dominate the load.
+
+[nodes.bridge]
+# cp.csv columns: customerId,productId,numPurchases,avgPrice
+start_column = "customerId"
+start_prefix = "C-"          # must match the surrogate used in customers JSONL
+end_column   = "productId"
+end_prefix   = "P-"          # must match the surrogate used in products JSONL
+start_rel    = "HAS_SUMMARY"
+end_rel      = "FOR_PRODUCT_GROUP"
+props        = { numPurchases = "long", avgPrice = "double" }
+
+# ---------------------------------------------------------------------------
+# No [[relationships]] entries, deliberately.
+#
+# Both relationship types are created by the bridge above, inside the same
+# transaction as the node. Declaring them here as well would load them a
+# second time.
+# ---------------------------------------------------------------------------
