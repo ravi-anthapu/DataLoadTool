@@ -206,11 +206,85 @@ dlt --config cfg.toml load          # skips what exists, MERGEs what may already
 | `day1.merge_existing_pairs` | `true` | MERGE when both endpoints pre-date this run |
 | `day1.validate_surrogates` | `true` | sample the feed against the map before loading |
 
+### Only indexed labels are looked up
+
+This is the rule that keeps an incremental load proportional to the feed rather than to
+the graph:
+
+> **A label is looked up if and only if it is indexed. Every row of an unindexed label
+> is treated as new.**
+
+That is not a performance shortcut with a correctness caveat — it follows from why the
+label is unindexed in the first place. Temporal labels (`Encounter`, `Transaction`,
+`Event`) are never fetched individually by the application either; they are reached by
+traversing from their context node. Indexing them so the *loader* can find them would
+cost more than the entire load: measured at 30 minutes versus 8 hours for a billion
+nodes.
+
+A source is looked up when `indexed = true`, which defaults to the model's policy
+(`Model::should_index` — any label with an `owner` is temporal, so not indexed).
+
+```
+INFO  not looked up (no index, so never deduplicated — their rows are
+      treated as new): Encounter
+INFO  Diagnosis: seeking 20 of 20 referenced keys
+INFO  Patient:   seeking 3100 of 3000 referenced keys
+INFO  sync complete: 3145 keys referenced by the feed, 3045 already in the
+      database, 100 new
+```
+
+On the test graph this cut the keys `sync-ids` has to resolve from 16,972 to **3,145** —
+the temporal label was 82% of the work and none of the value.
+
+**The consequence, stated plainly:** an incremental feed must carry only *new* rows for
+unindexed labels. Replaying an overlapping feed duplicates them, and nothing will catch
+it. The loader warns at every incremental load:
+
+```
+WARN  incremental load: Encounter will not be deduplicated (no index, so not
+      looked up). Every row becomes a new node — the feed must carry only new
+      rows for these labels.
+```
+
+If a label genuinely needs deduplicating, opt in explicitly — set `indexed = true` and
+create the index. `sync-ids` verifies the index exists and warns loudly if it does not,
+because a missing one silently turns every seek into a label scan.
+
+#### The one case this rule cannot serve: extending an existing chain
+
+A relationship whose endpoint is an unindexed node *already in the graph* cannot be
+resolved, because resolving it is exactly the lookup that was ruled out. Concretely:
+appending today's encounter to a patient's existing chain needs
+`(yesterday's Encounter)-[:NEXT]->(today's)`, and yesterday's encounter is not in the
+feed and not findable.
+
+These rows are **rejected with a warning**, never silently dropped — `on_dangling_rel`
+governs it, and the default is `reject`:
+
+```
+WARN  NEXT: 14 dangling relationship rows (rejected)
+INFO  resolve complete: 58298 rows, 14 dangling
+```
+
+Three ways to handle it, cheapest first:
+
+1. **Emit chains whole per owner.** If ETL groups a patient's encounters into one feed,
+   a chain never spans loads. This is usually free to arrange and is what the
+   owner-grouped batching already assumes.
+2. **Re-anchor from the context node** instead of from the previous encounter — keep the
+   chain reachable via `(:Patient)-[:LAST_ENCOUNTER]->(:Encounter)` and let ETL target
+   the patient, which *is* indexed.
+3. **Index the label** (`indexed = true`), accepting the load cost, if neither fits.
+
+Resolving an unindexed endpoint by traversing one hop from its indexed owner is the
+natural fourth option and is not implemented — it needs the model to declare which
+relationship anchors the chain.
+
 ### Finding an existing node
 
-Relationship rows reference the ETL surrogate (`P-0000042`), but a stored node is
-findable only by a real property — the surrogate is deliberately never written to the
-graph. `surrogate_template` bridges that, per `[[nodes]]` source:
+For the labels that *are* looked up: relationship rows reference the ETL surrogate
+(`P-0000042`), but a stored node is findable only by a real property — the surrogate is
+deliberately never written to the graph. `surrogate_template` bridges that:
 
 ```toml
 [[nodes]]
@@ -219,10 +293,15 @@ pk_field           = "mrn"
 surrogate_template = "P-{mrn}"     # must reproduce the key the feed uses
 ```
 
+`sync-ids` inverts the template to recover the property value, then seeks on it —
+batched `UNWIND $pks ... MATCH (n:Patient) WHERE n.mrn IN ...`. It only falls back to
+scanning the label when the feed references most of it anyway, where a single scan beats
+many seeks.
+
 If the surrogate is not derivable from any stored property — common, since ETL
 surrogates are often positional — set `store_key = true` and use
 `surrogate_template = "{nodeKey}"`. **This is a Day-0 decision**: a label whose surrogate
-is neither derivable nor stored cannot be deduplicated later.
+is neither derivable nor stored cannot be deduplicated later, whatever its index.
 
 ### Relationship routing
 

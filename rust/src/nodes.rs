@@ -85,6 +85,27 @@ pub async fn run(cfg: &Config) -> Result<()> {
 
     if cfg.day1.enabled {
         crate::day1::validate_surrogates(cfg, &ids.lock().unwrap())?;
+
+        // Unindexed labels are never looked up, so every row becomes a new
+        // node. That is the intended trade — indexing them to get
+        // deduplication costs far more than it saves — but it makes the feed
+        // responsible for containing only new rows.
+        let model = crate::planner::load_model(cfg)?;
+        let always_new: Vec<&str> = cfg
+            .nodes
+            .iter()
+            .filter(|n| !crate::day1::resolvable(n, &model))
+            .map(|n| n.label.as_str())
+            .collect();
+        if !always_new.is_empty() {
+            tracing::warn!(
+                "incremental load: {} will not be deduplicated (no index, so not \
+                 looked up). Every row becomes a new node — the feed must carry \
+                 only new rows for these labels. To change that, set \
+                 indexed = true on the source and create the index.",
+                always_new.join(", ")
+            );
+        }
     }
 
     let todo = { ctl.lock().unwrap().todo("nodes")? };

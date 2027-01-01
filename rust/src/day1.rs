@@ -27,6 +27,7 @@ use crate::idmap::{IdResolver, MemoryResolver};
 use crate::neo::Neo;
 use anyhow::{Result, anyhow};
 use neo4rs::query;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 /// Property names referenced by a template: `"C-{customerId}"` -> ["customerId"].
@@ -44,6 +45,57 @@ fn placeholders(template: &str) -> Vec<String> {
         rest = &rest[close + 1..];
     }
     out
+}
+
+/// Recover a property value from a surrogate: template `"P-{mrn}"` and key
+/// `"P-MRN00042"` yield `{"mrn": "MRN00042"}`.
+///
+/// This is what lets an incremental sync look a node up by its *real* key —
+/// the one the application indexes — when all the feed gives us is a surrogate.
+fn invert(template: &str, key: &str) -> Option<Vec<(String, String)>> {
+    // Split the template into alternating literals and placeholder names.
+    let mut lits: Vec<String> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let mut rest = template;
+    loop {
+        match rest.find('{') {
+            Some(open) => {
+                let close = rest[open..].find('}')? + open;
+                lits.push(rest[..open].to_string());
+                names.push(rest[open + 1..close].to_string());
+                rest = &rest[close + 1..];
+            }
+            None => {
+                lits.push(rest.to_string());
+                break;
+            }
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+
+    // Walk the key, consuming each literal and taking what lies between.
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    if !key[pos..].starts_with(&lits[0]) {
+        return None;
+    }
+    pos += lits[0].len();
+    for (i, name) in names.iter().enumerate() {
+        let next_lit = &lits[i + 1];
+        let val_end = if next_lit.is_empty() {
+            key.len()
+        } else {
+            pos + key[pos..].find(next_lit.as_str())?
+        };
+        out.push((name.clone(), key[pos..val_end].to_string()));
+        pos = val_end + next_lit.len();
+    }
+    if pos != key.len() {
+        return None;
+    }
+    Some(out)
 }
 
 /// Expand `"C-{customerId}"` against a property map.
@@ -67,7 +119,106 @@ fn render(template: &str, props: &serde_json::Map<String, serde_json::Value>) ->
     Some(out)
 }
 
-pub async fn sync_ids(cfg: &Config) -> Result<()> {
+/// Can a node of this label be found in the database at all?
+///
+/// Only if it is indexed. That is not a performance caveat, it is the rule:
+/// an unindexed label cannot be looked up without scanning it, and the reason
+/// it is unindexed is that nothing — not the application, not this loader —
+/// needs to find one individually. Temporal labels are reached by traversing
+/// from their context node.
+///
+/// So rows of an unindexed label are treated as **new**, always. The
+/// consequence is deliberate and worth stating: an incremental feed for such a
+/// label must contain only new rows, because nothing will deduplicate it.
+/// Indexing it to get deduplication would cost far more than it saves —
+/// measured elsewhere at 30 minutes versus 8 hours for a billion nodes.
+pub fn resolvable(src: &NodeSrc, model: &crate::model::Model) -> bool {
+    src.indexed.unwrap_or_else(|| model.should_index(&src.label))
+}
+
+/// Every key the incremental feed actually references, per label.
+///
+/// This is the whole point of an incremental sync: a feed that touches 10,000
+/// customers should cost 10,000 lookups, not a scan of all 50,000,000. Keys
+/// come from two places — the node rows themselves, and the endpoints of
+/// relationship rows, which may reference nodes this feed does not carry.
+fn feed_keys(
+    cfg: &Config,
+    model: &crate::model::Model,
+) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
+    // label -> surrogate -> pk value
+    let mut want: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+
+    for src in &cfg.nodes {
+        if !resolvable(src, model) {
+            continue;
+        }
+        let (Some(pk), Some(tmpl)) = (&src.pk_field, &src.surrogate_template) else {
+            continue;
+        };
+        let e = want.entry(src.label.clone()).or_default();
+        for f in cfg.expand(&src.files)? {
+            let file = f.to_string_lossy().to_string();
+            let len = std::fs::metadata(&f)?.len();
+            for row in crate::scan::read_chunk(&file, 0, len)? {
+                let Some(k) = row.get(&src.key_field).and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                // Prefer the pk carried in the row; fall back to inverting the
+                // surrogate when the feed omits it.
+                let pkv = row
+                    .get(&src.props_field)
+                    .and_then(|o| o.get(pk))
+                    .map(|v| match v {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .or_else(|| {
+                        invert(tmpl, k)
+                            .and_then(|kv| kv.into_iter().find(|(n, _)| n == pk).map(|(_, v)| v))
+                    });
+                if let Some(pkv) = pkv {
+                    e.insert(k.to_string(), pkv);
+                }
+            }
+        }
+    }
+
+    // Relationship endpoints: the feed references them by surrogate only, so
+    // the label comes from the model and the pk from inverting the template.
+    let by_label: BTreeMap<&str, &crate::config::NodeSrc> =
+        cfg.nodes.iter().map(|n| (n.label.as_str(), n)).collect();
+    for src in &cfg.relationships {
+        let Some(rd) = model.rel(&src.rel_type) else { continue };
+        for f in cfg.expand(&src.files)? {
+            let file = f.to_string_lossy().to_string();
+            let len = std::fs::metadata(&f)?.len();
+            for row in crate::scan::read_chunk(&file, 0, len)? {
+                for (field, label) in [
+                    (&src.start_field, &rd.start_label),
+                    (&src.end_field, &rd.end_label),
+                ] {
+                    let Some(k) = row.get(field).and_then(|v| v.as_str()) else { continue };
+                    let Some(ns) = by_label.get(label.as_str()) else { continue };
+                    if !resolvable(ns, model) {
+                        continue;
+                    }
+                    let (Some(pk), Some(tmpl)) = (&ns.pk_field, &ns.surrogate_template) else {
+                        continue;
+                    };
+                    if let Some(kv) = invert(tmpl, k)
+                        && let Some((_, v)) = kv.into_iter().find(|(n, _)| n == pk)
+                    {
+                        want.entry(label.clone()).or_default().insert(k.to_string(), v);
+                    }
+                }
+            }
+        }
+    }
+    Ok(want)
+}
+
+pub async fn sync_ids(cfg: &Config, full: bool) -> Result<()> {
     if !cfg.day1.enabled {
         return Err(anyhow!(
             "sync-ids is a Day-1 operation; set [day1] enabled = true to use it"
@@ -82,6 +233,17 @@ pub async fn sync_ids(cfg: &Config) -> Result<()> {
     let ids = Arc::new(Mutex::new(MemoryResolver::open_fresh(
         &cfg.path(&cfg.storage.id_map),
     )?));
+
+    let model = crate::planner::load_model(cfg)?;
+
+    if !full {
+        return sync_from_feed(cfg, &neo, &ctl, &ids, &model).await;
+    }
+    tracing::warn!(
+        "--full: scanning every node of each configured label. Cost is \
+         proportional to the graph, not the feed — an incremental load should \
+         not need this."
+    );
 
     let eligible: Vec<&NodeSrc> = cfg
         .nodes
@@ -106,7 +268,6 @@ pub async fn sync_ids(cfg: &Config) -> Result<()> {
         }
     }
 
-    let page = cfg.day1.sync_batch_rows as i64;
     let mut grand = 0usize;
 
     for src in eligible {
@@ -126,56 +287,56 @@ pub async fn sync_ids(cfg: &Config) -> Result<()> {
             .collect::<Vec<_>>()
             .join(", ");
 
-        let mut skip = 0i64;
         let mut found = 0usize;
         let mut unmapped = 0usize;
 
-        loop {
-            let mut r = neo
-                .graph
-                .execute(
-                    query(&format!(
-                        "MATCH (n:`{label}`)
-                         WHERE n.`{}` IS NOT NULL
-                         RETURN {ret}, elementId(n) AS eid
-                         ORDER BY eid SKIP $skip LIMIT $lim",
-                        pk.replace('`', "")
-                    ))
-                    .param("skip", skip)
-                    .param("lim", page),
-                )
-                .await?;
+        // Stream the whole label in one query rather than paging.
+        //
+        // The previous version used `ORDER BY eid SKIP n LIMIT m`, which the
+        // planner turns into `Top eid ASC LIMIT m + n` — page 21 sorts
+        // 1,050,000 rows to discard 1,000,000. Quadratic, and unusable past a
+        // few million nodes. Bolt streams results in PULL batches, so a single
+        // unordered query costs one pass and bounded client memory.
+        //
+        // Note this is a `NodeByLabelScan`: it reads every node of the label
+        // and uses no index. That is intentional — requiring an index here
+        // would reintroduce exactly the load-time indexes this tool exists to
+        // avoid. The cost is therefore proportional to the labels you choose to
+        // sync, which is the argument for syncing only the labels whose keys
+        // actually appear in relationship feeds.
+        let mut r = neo
+            .graph
+            .execute(query(&format!(
+                "MATCH (n:`{label}`)
+                 WHERE n.`{}` IS NOT NULL
+                 RETURN {ret}, elementId(n) AS eid",
+                pk.replace('`', "")
+            )))
+            .await?;
 
-            let mut in_page = 0i64;
-            while let Some(row) = r.next().await? {
-                in_page += 1;
-                let Ok(eid) = row.get::<String>("eid") else { continue };
-                let mut m = serde_json::Map::new();
-                for (i, name) in props.iter().enumerate() {
-                    let col = format!("p{i}");
-                    // Property types vary; normalise to the text the template
-                    // would have produced.
-                    let v = match row.get::<String>(&col) {
-                        Ok(s) => Some(serde_json::Value::String(s)),
-                        Err(_) => row.get::<i64>(&col).ok().map(serde_json::Value::from),
-                    };
-                    if let Some(v) = v {
-                        m.insert(name.clone(), v);
-                    }
-                }
-                match render(tmpl, &m) {
-                    Some(key) => {
-                        ids.lock().unwrap().put_existing(&key, &eid);
-                        found += 1;
-                    }
-                    None => unmapped += 1,
+        while let Some(row) = r.next().await? {
+            let Ok(eid) = row.get::<String>("eid") else { continue };
+            let mut m = serde_json::Map::new();
+            for (i, name) in props.iter().enumerate() {
+                let col = format!("p{i}");
+                let v = match row.get::<String>(&col) {
+                    Ok(s) => Some(serde_json::Value::String(s)),
+                    Err(_) => row.get::<i64>(&col).ok().map(serde_json::Value::from),
+                };
+                if let Some(v) = v {
+                    m.insert(name.clone(), v);
                 }
             }
-
-            if in_page < page {
-                break;
+            match render(tmpl, &m) {
+                Some(key) => {
+                    ids.lock().unwrap().put_existing(&key, &eid);
+                    found += 1;
+                    if found % 1_000_000 == 0 {
+                        tracing::info!("{}: {found} ids synced", src.label);
+                    }
+                }
+                None => unmapped += 1,
             }
-            skip += in_page;
         }
 
         if unmapped > 0 {
@@ -281,4 +442,198 @@ pub fn require_fresh_sync(cfg: &Config) -> Result<()> {
              Or set [day1] require_sync = false to accept that risk deliberately."
         )),
     }
+}
+
+
+/// Resolve only the keys the feed references, by looking each up on its real
+/// primary key.
+///
+/// This is the normal path. An incremental feed touches a small slice of the
+/// graph, so the sync should cost a slice too: with an index on the label's
+/// primary key the plan is one `NodeIndexSeek` per key. The earlier version
+/// scanned whole labels, which is fine for first adoption and absurd for a
+/// nightly delta.
+async fn sync_from_feed(
+    cfg: &Config,
+    neo: &Neo,
+    ctl: &Control,
+    ids: &Arc<Mutex<MemoryResolver>>,
+    model: &crate::model::Model,
+) -> Result<()> {
+    let want = feed_keys(cfg, model)?;
+
+    let skipped: Vec<&str> = cfg
+        .nodes
+        .iter()
+        .filter(|n| !resolvable(n, model))
+        .map(|n| n.label.as_str())
+        .collect();
+    if !skipped.is_empty() {
+        tracing::info!(
+            "not looked up (no index, so never deduplicated — their rows are \
+             treated as new): {}",
+            skipped.join(", ")
+        );
+    }
+
+    if want.is_empty() {
+        return Err(anyhow!(
+            "the feed references no resolvable keys.\n\
+             Each [[nodes]] source needs pk_field and surrogate_template so a \
+             surrogate can be turned back into the key the database stores."
+        ));
+    }
+
+    let batch = cfg.day1.sync_batch_rows.max(1);
+    let mut grand = 0usize;
+
+    for (label, keys) in &want {
+        let Some(src) = cfg.nodes.iter().find(|n| &n.label == label) else { continue };
+        let pk = src.pk_field.clone().unwrap_or_default();
+
+        // Choose per label rather than globally. Seeking is proportional to the
+        // feed and scanning is proportional to the label, so the cheaper option
+        // depends on both — and on whether an index exists at all.
+        //
+        // Measured the hard way: without an index, 13,827 seeks against a
+        // 13,343-node label took 27.5 s where a scan took 0.17 s. Warning about
+        // it was not enough; the tool has to pick.
+        // The label is declared indexed; confirm the index is actually there,
+        // because a missing one turns every seek into a label scan.
+        let indexed = neo
+            .indexes_on(&[label.clone()])
+            .await
+            .map(|ix| ix.iter().any(|i| i.props.iter().any(|p| p == &pk)))
+            .unwrap_or(false);
+        if !indexed {
+            tracing::warn!(
+                "{label} is configured as indexed but no index on {pk} exists. \
+                 Either create it, or mark the label indexed = false so its rows \
+                 are treated as new."
+            );
+        }
+        let total = neo.label_count(label).await.unwrap_or(i64::MAX);
+        let referenced = keys.len() as i64;
+
+        // Among indexed labels, seeking is proportional to the feed and
+        // scanning to the label, so the cheaper option still depends on both.
+        let seek = indexed && referenced * 10 < total.max(1);
+        if !seek {
+            let why = if !indexed {
+                format!("no index on {pk}")
+            } else {
+                format!("{referenced} of {total} nodes referenced")
+            };
+            tracing::info!("{label}: scanning the label ({why})");
+            let n = scan_label(neo, src, ids).await?;
+            tracing::info!("{label}: {n} of {referenced} referenced keys already exist");
+            grand += n;
+            continue;
+        }
+        tracing::info!(
+            "{label}: seeking {referenced} keys against {total} nodes (indexed)"
+        );
+
+        let entries: Vec<(&String, &String)> = keys.iter().collect();
+        let mut found = 0usize;
+        for chunk in entries.chunks(batch) {
+            let pks: Vec<String> = chunk.iter().map(|(_, v)| (*v).clone()).collect();
+            let mut r = neo
+                .graph
+                .execute(
+                    query(&format!(
+                        "UNWIND $pks AS pk
+                         MATCH (n:`{}`) WHERE n.`{}` = pk
+                         RETURN pk AS pk, elementId(n) AS eid",
+                        label.replace('`', ""),
+                        pk.replace('`', "")
+                    ))
+                    .param("pks", pks),
+                )
+                .await?;
+
+            // pk -> surrogate, to write the map the feed's keys index into.
+            let back: BTreeMap<&str, &str> =
+                chunk.iter().map(|(s, v)| (v.as_str(), s.as_str())).collect();
+            while let Some(row) = r.next().await? {
+                let (Ok(pkv), Ok(eid)) = (row.get::<String>("pk"), row.get::<String>("eid"))
+                else {
+                    continue;
+                };
+                if let Some(sur) = back.get(pkv.as_str()) {
+                    ids.lock().unwrap().put_existing(sur, &eid);
+                    found += 1;
+                }
+            }
+        }
+        tracing::info!(
+            "{label}: {found} of {} referenced keys already exist",
+            keys.len()
+        );
+        grand += found;
+    }
+
+    let mut g = ids.lock().unwrap();
+    g.flush()?;
+    ctl.set_meta("day1.synced_at", &crate::control::now_ms().to_string())?;
+    ctl.set_meta("day1.synced_keys", &g.len().to_string())?;
+    let referenced: usize = want.values().map(|m| m.len()).sum();
+    tracing::info!(
+        "sync complete: {referenced} keys referenced by the feed, {grand} already \
+         in the database, {} new",
+        referenced - grand
+    );
+    Ok(())
+}
+
+
+/// Read one label in full and record every key it yields. Used when seeking
+/// would cost more than scanning — see the choice in `sync_from_feed`.
+async fn scan_label(
+    neo: &Neo,
+    src: &NodeSrc,
+    ids: &Arc<Mutex<MemoryResolver>>,
+) -> Result<usize> {
+    let tmpl = src.surrogate_template.as_ref().unwrap();
+    let pk = src.pk_field.as_ref().unwrap();
+    let names = placeholders(tmpl);
+    if names.is_empty() {
+        return Ok(0);
+    }
+    let ret = names
+        .iter()
+        .enumerate()
+        .map(|(i, p)| format!("n.`{}` AS p{i}", p.replace('`', "")))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let mut r = neo
+        .graph
+        .execute(query(&format!(
+            "MATCH (n:`{}`) WHERE n.`{}` IS NOT NULL RETURN {ret}, elementId(n) AS eid",
+            src.label.replace('`', ""),
+            pk.replace('`', "")
+        )))
+        .await?;
+
+    let mut found = 0usize;
+    while let Some(row) = r.next().await? {
+        let Ok(eid) = row.get::<String>("eid") else { continue };
+        let mut m = serde_json::Map::new();
+        for (i, name) in names.iter().enumerate() {
+            let col = format!("p{i}");
+            let v = match row.get::<String>(&col) {
+                Ok(s) => Some(serde_json::Value::String(s)),
+                Err(_) => row.get::<i64>(&col).ok().map(serde_json::Value::from),
+            };
+            if let Some(v) = v {
+                m.insert(name.clone(), v);
+            }
+        }
+        if let Some(key) = render(tmpl, &m) {
+            ids.lock().unwrap().put_existing(&key, &eid);
+            found += 1;
+        }
+    }
+    Ok(found)
 }

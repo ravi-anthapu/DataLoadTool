@@ -549,6 +549,13 @@ impl Neo {
             .await
     }
 
+    /// Label cardinality from the count store — O(1), no scan.
+    pub async fn label_count(&self, label: &str) -> Result<i64> {
+        let l = label.replace('`', "");
+        self.scalar_i64(&format!("MATCH (n:`{l}`) RETURN count(n) AS v"))
+            .await
+    }
+
     pub async fn count_rel(&self, ty: &str) -> Result<i64> {
         let t = ty.replace('`', "");
         self.scalar_i64(&format!("MATCH ()-[r:`{t}`]->() RETURN count(r) AS v"))

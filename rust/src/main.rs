@@ -115,7 +115,16 @@ enum Command {
     ///
     /// Needed only when the persisted id map is unavailable. Requires
     /// pk_field and surrogate_template on each [[nodes]] source.
-    SyncIds,
+    SyncIds {
+        /// Scan every node of each configured label instead of resolving only
+        /// the keys this feed references.
+        ///
+        /// Only for first adoption against a graph loaded by something else.
+        /// An incremental feed should never need it: cost becomes proportional
+        /// to the graph rather than to the feed.
+        #[arg(long)]
+        full: bool,
+    },
 
     /// Emit a machine-readable record of what the last run actually did
     ///
@@ -161,7 +170,7 @@ async fn main() -> Result<()> {
         Command::LoadRels => rels::run(&cfg).await,
         Command::Plan => planner::show(&cfg),
         Command::RunRecord => record::run(&cfg),
-        Command::SyncIds => day1::sync_ids(&cfg).await,
+        Command::SyncIds { full } => day1::sync_ids(&cfg, full).await,
         Command::Verify => verify::run(&cfg).await,
         Command::Finalize { create_indexes } => verify::finalize(&cfg, create_indexes).await,
         Command::Reset { yes } => verify::reset(&cfg, yes).await,

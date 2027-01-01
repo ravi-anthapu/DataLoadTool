@@ -404,7 +404,19 @@ dlt --config $CFG load         # skip existing nodes, MERGE pairs that may conne
 earlier load, because the graph may have changed in between and Neo4j reuses element ids
 after deletion — an inherited map can point at the wrong node rather than at nothing.
 
-Each `[[nodes]]` source needs a way back from a stored node to the key the feed uses:
+**Only indexed labels are looked up.** Everything else is treated as new, because the
+reason those labels have no index is that nothing needs to find one individually — see
+[`rust/README.md`](rust/README.md) for the full argument. The practical consequence: an
+incremental feed must carry only new rows for temporal labels, since nothing will
+deduplicate them. To override, set `indexed = true` on the source and create the index.
+
+It also means a relationship cannot point *back* at an unindexed node that is already in
+the graph — extending an existing encounter chain, for example. Those rows are rejected
+with a warning rather than dropped. Group each owner's chain into a single feed, or
+anchor it from the indexed context node.
+
+Each looked-up `[[nodes]]` source needs a way back from a stored node to the key the
+feed uses:
 
 ```toml
 pk_field           = "mrn"

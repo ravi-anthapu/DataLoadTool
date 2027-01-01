@@ -303,8 +303,14 @@ pub struct NodeSrc {
     /// relationship rows use. Placeholders name properties.
     #[serde(default)]
     pub surrogate_template: Option<String>,
-    /// Override the model's index policy for this label. Unset = use the model
+    /// Whether this label is indexed — which also decides whether an
+    /// incremental load looks it up at all. Unset = use the model
     /// (temporal/owned labels are not indexed; see `Model::should_index`).
+    ///
+    /// An unindexed label is never looked up and all its rows are treated as
+    /// new. That is the point: the label is unindexed because nothing needs to
+    /// find one of its nodes individually, and indexing it just so the loader
+    /// can deduplicate would cost more than the load itself.
     #[serde(default)]
     pub indexed: Option<bool>,
 }
