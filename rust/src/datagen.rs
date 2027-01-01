@@ -2,7 +2,12 @@
 //!
 //! Deliberately generates the two shapes the scheduler has to tell apart:
 //!   * an *owned* spine  — FIRST_ENCOUNTER / NEXT / LAST_ENCOUNTER, confined to one
-//!     patient, so it can be grouped by owner and loaded with zero contention;
+//!     patient, so it can be grouped by owner and loaded with zero contention.
+//!     These are emitted as the *chain* input format (../INPUT-FORMATS.md): the
+//!     encounter rows carry an owner and a `seq`, and the three relationship
+//!     types are derived by the loader rather than written here. That is not a
+//!     saving, it is the only form that works incrementally — the edge into an
+//!     existing chain's tail references a node ETL has never seen;
 //!   * a *shared-facing* type — HAS_DIAGNOSIS, pointing at a small dimension with a
 //!     deliberately skewed degree distribution so some diagnoses are supernodes.
 //!
@@ -68,9 +73,6 @@ pub fn generate(out: &Path, patients: usize, encounters: usize, diagnoses: usize
     // --- patients and their encounter chains -------------------------------
     let mut wp = writer(&out.join("patient"), "patient-0000.jsonl")?;
     let mut we = writer(&out.join("encounter"), "encounter-0000.jsonl")?;
-    let mut w_first = writer(&out.join("rel_first_encounter"), "part-0000.jsonl")?;
-    let mut w_last = writer(&out.join("rel_last_encounter"), "part-0000.jsonl")?;
-    let mut w_next = writer(&out.join("rel_next"), "part-0000.jsonl")?;
     let mut w_diag = writer(&out.join("rel_has_diagnosis"), "part-0000.jsonl")?;
     let mut w_prov = writer(&out.join("rel_has_provider"), "part-0000.jsonl")?;
 
@@ -109,13 +111,6 @@ pub fn generate(out: &Path, patients: usize, encounters: usize, diagnoses: usize
             if first.is_none() {
                 first = Some(ek.clone());
             }
-            if let Some(pv) = &prev {
-                writeln!(
-                    w_next,
-                    r#"{{"startNode":"{pv}","endNode":"{ek}","type":"NEXT","properties":{{}}}}"#
-                )?;
-                n_rels += 1;
-            }
 
             // Skewed diagnosis choice: squaring a uniform draw concentrates mass
             // on low indices, so D-00000 and friends become genuine supernodes.
@@ -141,25 +136,13 @@ pub fn generate(out: &Path, patients: usize, encounters: usize, diagnoses: usize
             prev = Some(ek);
         }
 
-        if let Some(f) = first {
-            writeln!(
-                w_first,
-                r#"{{"startNode":"{pk}","endNode":"{f}","type":"FIRST_ENCOUNTER","properties":{{}}}}"#
-            )?;
-            n_rels += 1;
-        }
-        if let Some(l) = prev {
-            writeln!(
-                w_last,
-                r#"{{"startNode":"{pk}","endNode":"{l}","type":"LAST_ENCOUNTER","properties":{{}}}}"#
-            )?;
-            n_rels += 1;
-        }
+        // FIRST_ENCOUNTER / NEXT / LAST_ENCOUNTER are deliberately NOT written.
+        // `seq` and `ownerKey` on the encounter rows already say everything they
+        // would, and the loader derives them from exactly that.
+        let _ = (&first, &prev);
     }
 
-    for w in [
-        &mut wp, &mut we, &mut w_first, &mut w_last, &mut w_next, &mut w_diag, &mut w_prov,
-    ] {
+    for w in [&mut wp, &mut we, &mut w_diag, &mut w_prov] {
         w.flush()?;
     }
 
@@ -185,24 +168,32 @@ fn write_model(base: &Path) -> Result<()> {
         &p,
         r#"{
   "nodes": [
-    { "label": "Patient",
+    { "label": "Patient", "role": "root_entity",
+      "rationale": "The only label the application looks up by key. Everything else is reached from here.",
+      "consumption": { "access": [ { "pattern": "lookup", "by": "mrn" } ] },
       "properties": {
         "mrn":       { "type": "string", "required": true },
         "birthYear": { "type": "long" },
         "riskScore": { "type": "double" }
       }
     },
-    { "label": "Encounter",
+    { "label": "Encounter", "role": "pure_temporal",
       "owner": { "type": "FIRST_ENCOUNTER", "from": "Patient" },
-      "_comment": "temporal: reached only via its Patient, never looked up directly -> not indexed",
+      "rationale": "Append-only and ~100x the patient count. Never identified individually by the application -- only ever read as a run of a patient's chain -- so it is never indexed and never checked on load.",
+      "consumption": {
+        "arrival": "in_order",
+        "access": [ { "pattern": "traverse", "from": "Patient", "via": "FIRST_ENCOUNTER|NEXT" } ]
+      },
       "properties": {
         "seq":           { "type": "long" },
         "lengthOfStay":  { "type": "long" }
       }
     },
-    { "label": "Diagnosis", "dimension": true,
+    { "label": "Diagnosis", "dimension": true, "role": "dimension",
+      "rationale": "Small shared code set with a skewed inbound degree -- some codes are genuine supernodes.",
+      "consumption": { "access": [ { "pattern": "lookup", "by": "code" } ] },
       "properties": { "code": { "type": "string" }, "description": { "type": "string" } } },
-    { "label": "Provider", "dimension": true,
+    { "label": "Provider", "dimension": true, "role": "dimension",
       "properties": { "name": { "type": "string" }, "specialty": { "type": "string" } } }
   ],
 
@@ -218,7 +209,9 @@ fn write_model(base: &Path) -> Result<()> {
       "properties": { "primary": { "type": "boolean" } } },
     { "type": "HAS_PROVIDER",    "startLabel": "Encounter", "endLabel": "Provider",
       "shape": "hub_dimension", "hotSide": "end", "cardinality": "unique_pair" }
-  ]
+  ],
+
+  "_comment": "FIRST_ENCOUNTER / LAST_ENCOUNTER / NEXT are declared here because they exist in the graph, but they are NOT fed as relationship rows -- see [nodes.chain] in dlt.toml. They are derived from each encounter's ownerKey and seq. ../INPUT-FORMATS.md explains why that is the only form that works incrementally."
 }
 "#,
     )
@@ -266,17 +259,31 @@ max_retries     = 5
 # `nodeKey` is an ETL-generated surrogate used only to drive this load; it is not
 # written to the graph (store_key defaults to false). `pk_field` names the real
 # primary key inside `properties` — the one the application indexes and queries.
-# It is unused for Day-0 and required for Day-1 incremental.
+# It is unused for the initial load and required for incremental loads.
 
 [[nodes]]
 label    = "Patient"
 files    = ["{d}/patient/*.jsonl"]
 pk_field = "mrn"
+# Make the surrogate a deterministic function of the real key so an incremental
+# load can turn "P-0000042" back into something the database can be searched on.
+surrogate_template = "P-{{mrn}}"
 
+# The encounter timeline. No rel_next / rel_first_encounter / rel_last_encounter
+# feeds exist: [nodes.chain] tells the loader to derive all three from each
+# row's ownerKey and seq. See ../INPUT-FORMATS.md -- on an incremental load this
+# is not a convenience, it is the only form that works, because the edge into an
+# existing chain's tail references a node ETL has never seen.
 [[nodes]]
 label       = "Encounter"
 files       = ["{d}/encounter/*.jsonl"]
 owner_field = "ownerKey"
+
+[nodes.chain]
+order_by = "seq"
+next     = "NEXT"
+first    = "FIRST_ENCOUNTER"
+latest   = "LAST_ENCOUNTER"
 
 [[nodes]]
 label    = "Diagnosis"
@@ -287,18 +294,6 @@ pk_field = "code"
 label    = "Provider"
 files    = ["{d}/provider/*.jsonl"]
 pk_field = "name"
-
-[[relationships]]
-type  = "FIRST_ENCOUNTER"
-files = ["{d}/rel_first_encounter/*.jsonl"]
-
-[[relationships]]
-type  = "LAST_ENCOUNTER"
-files = ["{d}/rel_last_encounter/*.jsonl"]
-
-[[relationships]]
-type  = "NEXT"
-files = ["{d}/rel_next/*.jsonl"]
 
 [[relationships]]
 type  = "HAS_DIAGNOSIS"

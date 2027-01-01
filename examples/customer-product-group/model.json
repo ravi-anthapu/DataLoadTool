@@ -1,21 +1,39 @@
 {
+  "_comment": "Reference model 1 — entirely the DIRECT input format (../../INPUT-FORMATS.md). Every relationship is a stated foreign key ETL already holds, so nothing is positional and nothing is derived. This is why model 1 behaves the same on an initial and an incremental load, and why it has been the straightforward one.",
+
   "nodes": [
-    { "label": "Customer",
+    { "label": "Customer", "role": "root_entity",
+      "rationale": "The lookup entry point. Indexed because the application finds a customer by id; everything else is reached from here.",
+      "consumption": {
+        "access": [ { "pattern": "lookup", "by": "customerId" } ]
+      },
       "properties": {
         "customerId": { "type": "long", "required": true },
         "name":       { "type": "string" },
         "age":        { "type": "long" }
       }
     },
-    { "label": "ProductGroup", "dimension": true,
+
+    { "label": "ProductGroup", "dimension": true, "role": "dimension",
+      "rationale": "Small shared set with very high in-degree — a genuine supernode on the inbound side, which is why FOR_PRODUCT_GROUP is scheduled as hub_dimension with hotSide = end.",
+      "consumption": {
+        "access": [ { "pattern": "lookup", "by": "productId" } ]
+      },
       "properties": {
         "productId": { "type": "long", "required": true },
         "name":      { "type": "string" }
       }
     },
-    { "label": "Summary",
+
+    { "label": "Summary", "role": "pure_temporal",
       "owner": { "type": "HAS_SUMMARY", "from": "Customer" },
-      "_comment": "unique per (customer, productGroup); reached only via its Customer, never looked up directly -> not indexed",
+      "rationale": "One per (customer, productGroup). An owned detail node, not a timeline member, but it loads like one: reached only by traversing from its Customer, never looked up individually, so never indexed and never checked. An incremental feed must therefore carry only new (customer, productGroup) pairs — re-feeding an existing pair would duplicate it. Revising a summary in place is an update, not a load, and is out of scope for this tool.",
+      "consumption": {
+        "arrival": "in_order",
+        "access": [
+          { "pattern": "traverse", "from": "Customer", "via": "HAS_SUMMARY" }
+        ]
+      },
       "properties": {
         "numPurchases": { "type": "long" },
         "avgPrice":     { "type": "double" }
@@ -25,7 +43,9 @@
 
   "relationships": [
     { "type": "HAS_SUMMARY", "startLabel": "Customer", "endLabel": "Summary",
-      "shape": "chain", "cardinality": "unique_pair" },
+      "_comment": "owner -> owned fan-out, NOT a sequence. Both ends resolve to the same root, so it is grouped by owner and loaded with zero contention.",
+      "shape": "generic", "cardinality": "unique_pair" },
+
     { "type": "FOR_PRODUCT_GROUP", "startLabel": "Summary", "endLabel": "ProductGroup",
       "shape": "hub_dimension", "hotSide": "end", "cardinality": "unique_pair" }
   ]

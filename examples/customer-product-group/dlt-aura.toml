@@ -124,13 +124,19 @@ probe_interval     = "15s"
 label    = "Customer"
 files    = ["cpg_jsonl/customer/*.jsonl"]
 # The application's real primary key, inside `properties`. Used by
-# `finalize --create-indexes`; not needed during the load itself.
+# `finalize --create-indexes`; not needed during the initial load itself.
 pk_field = "customerId"
+# The ETL surrogate is "C-<customerId>", so it is a deterministic function of
+# the real key and can be inverted back to something the database can be
+# searched on. That is what makes an incremental load possible later — retrofit
+# it after ETL is written and it is painful. See ../../INPUT-FORMATS.md.
+surrogate_template = "C-{customerId}"
 
 [[nodes]]
 label    = "ProductGroup"
 files    = ["cpg_jsonl/productgroup/*.jsonl"]
 pk_field = "productId"
+surrogate_template = "P-{productId}"
 
 # ---------------------------------------------------------------------------
 # The bridge label — wave 1, after the id map is populated.
