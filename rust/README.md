@@ -182,6 +182,90 @@ active transactions and warns rather than refusing:
 [INFO] concurrent transactions            none — the loader has the database to itself
 ```
 
+## Day-1 (incremental) loading
+
+Opt-in via `[day1] enabled = true`. Off by default — a Day-0 load pays nothing for it.
+
+**Day-1 is treated as independent of Day-0, not layered on it.** The graph may have
+changed in between: other writers, deletions, a restore. And because Neo4j reuses
+element ids after deletion, an inherited id map is worse than no map — a stale entry can
+point at a *different* node that now occupies that id, and relationships would be
+attached to it silently. So `sync-ids` discards the old map and rebuilds it from the
+database, and a Day-1 load refuses to start without one.
+
+```bash
+dlt --config cfg.toml sync-ids      # fresh map from the database
+dlt --config cfg.toml load          # skips what exists, MERGEs what may already connect
+```
+
+| Setting | Default | |
+|---|---|---|
+| `day1.enabled` | `false` | master switch |
+| `day1.require_sync` | `true` | refuse to load without a fresh `sync-ids` |
+| `day1.skip_existing_nodes` | `true` | a key already in the map is already in the graph |
+| `day1.merge_existing_pairs` | `true` | MERGE when both endpoints pre-date this run |
+| `day1.validate_surrogates` | `true` | sample the feed against the map before loading |
+
+### Finding an existing node
+
+Relationship rows reference the ETL surrogate (`P-0000042`), but a stored node is
+findable only by a real property — the surrogate is deliberately never written to the
+graph. `surrogate_template` bridges that, per `[[nodes]]` source:
+
+```toml
+[[nodes]]
+label              = "Patient"
+pk_field           = "mrn"
+surrogate_template = "P-{mrn}"     # must reproduce the key the feed uses
+```
+
+If the surrogate is not derivable from any stored property — common, since ETL
+surrogates are often positional — set `store_key = true` and use
+`surrogate_template = "{nodeKey}"`. **This is a Day-0 decision**: a label whose surrogate
+is neither derivable nor stored cannot be deduplicated later.
+
+### Relationship routing
+
+Classified per row at resolve time, so a batch is never a mix:
+
+| both endpoints pre-existing | `cardinality` | action |
+|---|---|---|
+| yes | `unique_pair` | **MERGE** — may already connect |
+| yes | `multi` | CREATE |
+| either endpoint new | any | **CREATE** — cannot already exist, so no lookup |
+
+That last row is the brief's original rule and is what keeps Day-1 cheap: the expensive
+case is avoided whenever anything is new.
+
+### Tested
+
+Day-0 of 3,000 patients, then 50 patients deleted externally, then a Day-1 feed of 3,500:
+
+```
+sync-ids      2,950 patients + 20 diagnoses + 25 providers recovered
+              (the 50 deleted are correctly absent)
+validation    Patient: 75% of sampled keys already known
+result        3,500 patients, 3,500 distinct — 2,950 skipped,
+              50 recreated, 500 new
+```
+
+Replaying an **identical** feed, the hardest idempotence case:
+
+```
+              16,388 nodes -> 16,388      0 created
+              56,440 rels  -> 56,440      0 created
+all five relationship types classified 100% MERGE
+```
+
+### Two failure modes this surfaced, both now guarded
+
+- **A wrong `surrogate_template` duplicates silently.** `"P-{mrn}"` produced
+  `P-MRN00000042` while the feed used `P-0000042`; nothing errored and 2,950 patients
+  were duplicated. `validate_surrogates` now samples the feed and reports the match rate.
+- **An undeclared `cardinality` duplicates silently.** `FIRST_ENCOUNTER` had none, so it
+  defaulted to CREATE and a replay produced 3,000 duplicate pairs. Day-1 now warns for
+  every type without an explicit `cardinality`.
+
 ## What is implemented vs. what the plan specifies
 
 | Plan feature | Status |
@@ -209,7 +293,7 @@ active transactions and warns rather than refusing:
 | **AIMD adaptive concurrency** | not done — fixed worker counts |
 | **Supernode lanes** | not done |
 | **LLM advisor (`advise`), `profile`, `explain-run`** | not done |
-| **Day-1 incremental** | not done |
+
 
 The four "not done" items that matter for scale are the DuckDB resolver, Parquet,
 the streaming transcode, and AIMD. Everything load-bearing for *correctness* is

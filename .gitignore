@@ -1,0 +1,34 @@
+# ---- build output -------------------------------------------------------
+rust/target/
+spark/dist/
+**/__pycache__/
+*.pyc
+
+# ---- generated data and run state ---------------------------------------
+# Regenerate with:  dlt gen --out testrun/data --patients 25000
+testrun/
+test_data/
+state/
+state-*/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+idmap.tsv
+idmap.generation
+
+# ---- local-only, contains credentials -----------------------------------
+# settings.local.json records approved shell commands verbatim, which in this
+# project included a database password.
+.claude/settings.local.json
+
+# Session transcripts contain a live password and a third party's schema.
+# They live in ~/neo/_transcripts/, outside every repo. These patterns exist
+# only to catch an accidental copy back in.
+session-transcript*.jsonl
+*transcript*.jsonl
+_transcripts/
+
+# ---- os / editor --------------------------------------------------------
+.DS_Store
+*.swp
+*~

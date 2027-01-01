@@ -17,6 +17,8 @@ pub struct Config {
     #[serde(default)]
     pub safety: SafetyCfg,
     #[serde(default)]
+    pub day1: Day1Cfg,
+    #[serde(default)]
     pub nodes: Vec<NodeSrc>,
     #[serde(default)]
     pub relationships: Vec<RelSrc>,
@@ -185,6 +187,60 @@ pub fn parse_duration(s: &str) -> std::time::Duration {
     Duration::from_millis(num.trim().parse::<u64>().unwrap_or(0) * mult)
 }
 
+/// Incremental (Day-1) loading: the graph already contains data from a previous
+/// run, so nodes may already exist and relationships may already connect.
+///
+/// Off by default. A Day-0 load must not pay for any of this.
+#[derive(Debug, Deserialize, Clone)]
+pub struct Day1Cfg {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Skip node rows whose key is already in the id map.
+    ///
+    /// Makes the node phase idempotent: re-running a feed that overlaps a
+    /// previous one creates nothing twice. The check is against the map, not
+    /// the database, so it costs nothing per row.
+    #[serde(default = "d_true")]
+    pub skip_existing_nodes: bool,
+    /// For a `unique_pair` relationship whose endpoints both pre-date this run,
+    /// use MERGE instead of CREATE.
+    ///
+    /// MERGE between two already-known nodes walks the smaller endpoint's
+    /// relationship chain — no index required. Crucially this is decided per
+    /// *batch* at resolve time, so a batch is never a mix of CREATE and MERGE.
+    #[serde(default = "d_true")]
+    pub merge_existing_pairs: bool,
+    /// Refuse to run a Day-1 load unless `sync-ids` has rebuilt the map since
+    /// the last reset.
+    ///
+    /// On by default, and it should stay on. Day-1 is not necessarily layered
+    /// straight on top of Day-0 — other writers, deletions or a restore may have
+    /// intervened — and because Neo4j reuses element ids after deletion, an
+    /// inherited map can point at the wrong node rather than at nothing.
+    #[serde(default = "d_true")]
+    pub require_sync: bool,
+    /// Sample the input against the id map before loading, to catch a
+    /// `surrogate_template` that does not reproduce the feed's keys.
+    #[serde(default = "d_true")]
+    pub validate_surrogates: bool,
+    /// Page size for `sync-ids` when reading node ids back from the database.
+    #[serde(default = "d_sync_batch")]
+    pub sync_batch_rows: usize,
+}
+
+impl Default for Day1Cfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            skip_existing_nodes: true,
+            merge_existing_pairs: true,
+            require_sync: true,
+            validate_surrogates: true,
+            sync_batch_rows: 50_000,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct NodeSrc {
     pub label: String,
@@ -238,6 +294,15 @@ pub struct NodeSrc {
     /// must be found in the database (../PLAN.md §9).
     #[serde(default)]
     pub pk_field: Option<String>,
+    /// How to rebuild this label's load surrogate from a node already in the
+    /// database, e.g. `"C-{customerId}"`.
+    ///
+    /// Only `sync-ids` needs it, and only when the persisted id map is missing.
+    /// The surrogate is deliberately never written to the graph, so without a
+    /// template there is no way back from a stored node to the key that
+    /// relationship rows use. Placeholders name properties.
+    #[serde(default)]
+    pub surrogate_template: Option<String>,
     /// Override the model's index policy for this label. Unset = use the model
     /// (temporal/owned labels are not indexed; see `Model::should_index`).
     #[serde(default)]
@@ -370,6 +435,9 @@ fn d_retries() -> usize {
 }
 fn d_sweep() -> usize {
     200
+}
+fn d_sync_batch() -> usize {
+    50_000
 }
 fn d_window() -> String {
     "30m".into()

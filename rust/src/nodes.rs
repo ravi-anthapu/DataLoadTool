@@ -35,6 +35,7 @@ pub async fn run(cfg: &Config) -> Result<()> {
     // Stamp this id map so a resolved dataset can be checked against it later.
     let generation = MemoryResolver::generation(&cfg.path(&cfg.storage.id_map))?;
     tracing::debug!("id map generation {generation}");
+    crate::day1::require_fresh_sync(cfg)?;
     let neo = Neo::connect_waiting(cfg).await?;
     if cfg.safety.ledger {
         neo.ensure_ledger_index().await?;
@@ -65,6 +66,25 @@ pub async fn run(cfg: &Config) -> Result<()> {
         // meaningless without the server config it was achieved under.
         let g = ctl.lock().unwrap();
         crate::record::capture_server_facts(cfg, &g, &neo).await;
+    }
+
+    if cfg.day1.enabled {
+        let g = ids.lock().unwrap();
+        let (loaded, pre) = g.count_by_origin();
+        tracing::info!(
+            "day1: incremental mode — id map holds {} keys ({loaded} loaded, {pre} pre-existing)",
+            g.len()
+        );
+        if !g.is_incremental() {
+            tracing::warn!(
+                "day1 enabled but the id map is empty. If the graph already has data, \
+                 run `dlt sync-ids` first or nothing will be recognised as existing."
+            );
+        }
+    }
+
+    if cfg.day1.enabled {
+        crate::day1::validate_surrogates(cfg, &ids.lock().unwrap())?;
     }
 
     let todo = { ctl.lock().unwrap().todo("nodes")? };
@@ -131,12 +151,13 @@ pub async fn run(cfg: &Config) -> Result<()> {
             let sw = sweeper.clone();
             let retries = cfg.safety.max_retries;
             let trust = trust_ledger;
+            let skip_existing = cfg.day1.enabled && cfg.day1.skip_existing_nodes;
             let window = parse_duration(&cfg.safety.unavailable_window);
             let probe = parse_duration(&cfg.safety.probe_interval);
 
             tasks.spawn(async move {
                 let _permit = sem.acquire_owned().await.unwrap();
-                load_chunk(&neo, &ctl, &ids, &sw, &src, &chunk, retries, window, probe, trust).await
+                load_chunk(&neo, &ctl, &ids, &sw, &src, &chunk, retries, window, probe, trust, skip_existing).await
             });
         }
 
@@ -196,6 +217,7 @@ async fn load_chunk(
     window: std::time::Duration,
     probe: std::time::Duration,
     trust_ledger: bool,
+    skip_existing: bool,
 ) -> Result<()> {
     // A bridge label is created together with both of its relationships and
     // never enters the id map, so it takes a separate path.
@@ -207,7 +229,39 @@ async fn load_chunk(
     // The chunk's byte range is re-readable, so the groups below are identical to
     // whatever a previous attempt produced. That is what makes ledger recovery work.
     let rows = scan::read_chunk(&chunk.file, chunk.start_off, chunk.end_off)?;
-    let groups = build_groups(src, &rows, &chunk.batch_id)?;
+    let mut groups = build_groups(src, &rows, &chunk.batch_id)?;
+
+    // Day-1: a key already in the map is already in the graph. Dropping those
+    // rows is what makes re-running an overlapping feed idempotent.
+    //
+    // Note this makes batch *content* depend on map state while batch
+    // *identity* stays (file, offsets). That is still deterministic on replay,
+    // because the map is persisted — but running `sync-ids` between a failure
+    // and its retry can change what a replayed batch contains. The ledger
+    // still prevents double-commit; only the skip set can shift.
+    if skip_existing {
+        let g = ids.lock().unwrap();
+        let mut dropped = 0usize;
+        for grp in groups.iter_mut() {
+            let keep: Vec<bool> = grp.keys.iter().map(|k| !g.contains(k)).collect();
+            if keep.iter().all(|k| *k) {
+                continue;
+            }
+            dropped += keep.iter().filter(|k| !**k).count();
+            let mut it = keep.iter();
+            grp.payload.retain(|_| *it.next().unwrap());
+            let mut it2 = keep.iter();
+            grp.keys.retain(|_| *it2.next().unwrap());
+        }
+        if dropped > 0 {
+            tracing::debug!("{}: skipped {dropped} node(s) already present", src.label);
+        }
+        groups.retain(|g| !g.keys.is_empty());
+        if groups.is_empty() {
+            ctl.lock().unwrap().set_state(&chunk.batch_id, State::Committed, None)?;
+            return Ok(());
+        }
+    }
 
     for g in &groups {
         // An attempt that ended INFLIGHT or UNKNOWN has an unknown fate. Ask the

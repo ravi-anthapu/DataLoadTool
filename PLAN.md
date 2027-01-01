@@ -957,6 +957,12 @@ model IDs and pricing before implementing that step rather than hard-coding them
 
 ## 9. Day-1 / incremental loading
 
+> **Implemented and tested.** See `rust/README.md`. One thing below changed in the
+> building: Day-1 is **not** layered on Day-0. Arbitrary changes may have intervened, and
+> because element ids are reused after deletion an inherited id map can point at the
+> wrong node. `sync-ids` therefore discards and rebuilds, and a Day-1 load refuses to
+> start without it.
+
 The Day-0 design already carries most of what Day 1 needs; these are the specific hooks.
 
 **Prerequisite: an index on the *real* primary key.** Standard bulk-load shape — load

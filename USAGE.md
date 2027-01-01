@@ -391,6 +391,33 @@ which is entirely reasonable given how coarse the steps are.
 
 ---
 
+## Incremental (Day-1) loads
+
+Off by default. Enable with `[day1] enabled = true`, then:
+
+```bash
+dlt --config $CFG sync-ids     # rebuild the id map from the database — required
+dlt --config $CFG load         # skip existing nodes, MERGE pairs that may connect
+```
+
+`sync-ids` is not optional and not a fallback. Day-1 is treated as independent of any
+earlier load, because the graph may have changed in between and Neo4j reuses element ids
+after deletion — an inherited map can point at the wrong node rather than at nothing.
+
+Each `[[nodes]]` source needs a way back from a stored node to the key the feed uses:
+
+```toml
+pk_field           = "mrn"
+surrogate_template = "P-{mrn}"      # derivable from a stored property
+# or, when the surrogate is positional and cannot be derived:
+store_key          = true
+surrogate_template = "{nodeKey}"
+```
+
+Declare `cardinality` on every relationship type in `model.json`. Without it the default
+is CREATE, which duplicates anything that already exists. Full detail and test results in
+[`rust/README.md`](rust/README.md).
+
 ## Operating notes (all scenarios)
 
 ### Transient failures

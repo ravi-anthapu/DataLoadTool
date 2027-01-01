@@ -7,7 +7,7 @@
 
 use crate::config::Config;
 use crate::control::{Chunk, Control, State, batch_id};
-use crate::idmap::{IdResolver, MemoryResolver};
+use crate::idmap::{IdResolver, MemoryResolver, Origin};
 use crate::planner::{self, PartitionBy};
 use crate::parquet_io;
 use crate::scan;
@@ -51,9 +51,29 @@ pub fn run(cfg: &Config) -> Result<()> {
         };
 
         let np = tp.partitions.max(1) as usize;
+        // Separate buckets per write mode: a batch must be all-CREATE or
+        // all-MERGE, never a mix.
         let mut parts: Vec<Vec<(String, String, Value)>> = vec![Vec::new(); np];
+        let mut parts_merge: Vec<Vec<(String, String, Value)>> = vec![Vec::new(); np];
         let mut dangling = 0i64;
         let mut has_props = false;
+        let (mut n_create, mut n_merge) = (0i64, 0i64);
+        let day1 = cfg.day1.enabled && cfg.day1.merge_existing_pairs;
+        let declared = model.rel(&tp.rel_type).and_then(|r| r.cardinality.clone());
+        let unique_pair = declared.as_deref() == Some("unique_pair");
+        // On Day-1 an undeclared cardinality is not a neutral default: it means
+        // CREATE, which duplicates every relationship that already exists.
+        // Observed in testing — FIRST_ENCOUNTER had no `cardinality` and a
+        // re-run produced 3,000 duplicate pairs in silence.
+        if day1 && declared.is_none() {
+            tracing::warn!(
+                "{}: no `cardinality` declared in the model. Day-1 will CREATE these, \
+                 duplicating any that already exist. Declare \"unique_pair\" if at most \
+                 one may connect a given pair, or \"multi\" to confirm duplicates are \
+                 intended.",
+                tp.rel_type
+            );
+        }
 
         for f in cfg.expand(&src.files)? {
             let file = f.to_string_lossy().to_string();
@@ -77,6 +97,21 @@ pub fn run(cfg: &Config) -> Result<()> {
                     has_props = true;
                 }
 
+                // Day-1 routing. A relationship can only pre-exist if BOTH
+                // endpoints pre-date this run and the type is unique per pair.
+                // If either end was created moments ago, CREATE is provably
+                // safe and a MERGE would be wasted work — which is the rule the
+                // original brief stated and the reason this is cheap.
+                let may_exist = day1
+                    && unique_pair
+                    && ids.origin(sk) == Some(Origin::PreExisting)
+                    && ids.origin(ek) == Some(Origin::PreExisting);
+                if may_exist {
+                    n_merge += 1;
+                } else {
+                    n_create += 1;
+                }
+
                 // The partition key is what makes workers disjoint.
                 let pk: String = match tp.partition_by {
                     PartitionBy::Owner => {
@@ -88,7 +123,11 @@ pub fn run(cfg: &Config) -> Result<()> {
                     PartitionBy::End => eid.to_string(),
                 };
                 let idx = (hash64(&pk) % np as u64) as usize;
-                parts[idx].push((sid.to_string(), eid.to_string(), props));
+                if may_exist {
+                    parts_merge[idx].push((sid.to_string(), eid.to_string(), props));
+                } else {
+                    parts[idx].push((sid.to_string(), eid.to_string(), props));
+                }
             }
         }
 
@@ -106,48 +145,53 @@ pub fn run(cfg: &Config) -> Result<()> {
         std::fs::create_dir_all(&dir)?;
         let mut written = 0i64;
 
-        for (i, rows) in parts.iter_mut().enumerate() {
-            if rows.is_empty() {
-                continue;
-            }
-            // Consistent global lock-acquisition order: always touch the lower
-            // element id first. This is the cheapest deadlock mitigation there is,
-            // and it is the same sort that makes batches reproducible.
-            rows.sort_by(|a, b| {
-                let ka = if a.0 <= a.1 { (&a.0, &a.1) } else { (&a.1, &a.0) };
-                let kb = if b.0 <= b.1 { (&b.0, &b.1) } else { (&b.1, &b.0) };
-                ka.cmp(&kb)
-            });
+        // mode "c" = CREATE, "m" = MERGE. Encoded in the filename and in the
+        // chunk entity so the loader never has to re-inspect the data.
+        for (mode, buckets) in [("c", &mut parts), ("m", &mut parts_merge)] {
+            for (i, rows) in buckets.iter_mut().enumerate() {
+                if rows.is_empty() {
+                    continue;
+                }
+                // Consistent global lock-acquisition order: always touch the
+                // lower element id first. Same sort that makes batches
+                // reproducible.
+                rows.sort_by(|a, b| {
+                    let ka = if a.0 <= a.1 { (&a.0, &a.1) } else { (&a.1, &a.0) };
+                    let kb = if b.0 <= b.1 { (&b.0, &b.1) } else { (&b.1, &b.0) };
+                    ka.cmp(&kb)
+                });
 
-            let path = dir.join(format!("part-{i:05}.jsonl"));
-            let mut w = BufWriter::new(
-                File::create(&path).with_context(|| format!("creating {}", path.display()))?,
-            );
-            for (s, e, p) in rows.iter() {
-                let line = json!({"s": s, "e": e, "props": p});
-                writeln!(w, "{line}")?;
-            }
-            w.flush()?;
-            written += rows.len() as i64;
+                let path = dir.join(format!("part-{mode}-{i:05}.jsonl"));
+                let mut w = BufWriter::new(
+                    File::create(&path).with_context(|| format!("creating {}", path.display()))?,
+                );
+                for (s, e, p) in rows.iter() {
+                    let line = json!({"s": s, "e": e, "props": p});
+                    writeln!(w, "{line}")?;
+                }
+                w.flush()?;
+                written += rows.len() as i64;
 
-            register_chunks(
-                cfg,
-                &ctl,
-                &tp.rel_type,
-                &path.to_string_lossy(),
-                tp.wave,
-                i as i64,
-                has_props,
-            )?;
+                register_chunks(
+                    cfg, &ctl, &tp.rel_type, &path.to_string_lossy(),
+                    tp.wave, i as i64, has_props, mode == "m",
+                )?;
+            }
         }
 
         grand_total += written;
         tracing::info!(
-            "{}: resolved {written} rows into {} partitions (wave {}, by {})",
+            "{}: resolved {written} rows into {} partitions (wave {}, by {}){}",
             tp.rel_type,
-            parts.iter().filter(|p| !p.is_empty()).count(),
+            parts.iter().filter(|p| !p.is_empty()).count()
+                + parts_merge.iter().filter(|p| !p.is_empty()).count(),
             tp.wave,
-            tp.partition_by
+            tp.partition_by,
+            if n_merge > 0 {
+                format!(" — {n_create} CREATE, {n_merge} MERGE (both endpoints pre-existing)")
+            } else {
+                String::new()
+            }
         );
     }
 
@@ -164,6 +208,7 @@ fn register_chunks(
     wave: i64,
     partition: i64,
     has_props: bool,
+    merge: bool,
 ) -> Result<()> {
     use std::io::{BufRead, BufReader};
     let f = File::open(file)?;
@@ -175,7 +220,11 @@ fn register_chunks(
 
     // `entity` carries the property shape so the loader can pick the
     // property-less fast path without re-reading the data.
-    let entity = format!("{rel_type}\u{1}{}", if has_props { "p" } else { "n" });
+    let entity = format!(
+        "{rel_type}\u{1}{}{}",
+        if has_props { "p" } else { "n" },
+        if merge { "m" } else { "" }
+    );
 
     loop {
         line.clear();

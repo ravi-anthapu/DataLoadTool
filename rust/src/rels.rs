@@ -20,6 +20,7 @@ use tokio::sync::Semaphore;
 
 pub async fn run(cfg: &Config) -> Result<()> {
     let ctl = Arc::new(Mutex::new(Control::open(&cfg.path(&cfg.storage.control_db))?));
+    crate::day1::require_fresh_sync(cfg)?;
     let neo = Neo::connect_waiting(cfg).await?;
     if cfg.safety.ledger {
         neo.ensure_ledger_index().await?;
@@ -164,7 +165,7 @@ async fn load_chunk(
     probe: std::time::Duration,
     trust_ledger: bool,
 ) -> Result<()> {
-    let (rel_type, has_props) = split_entity(&chunk.entity);
+    let (rel_type, has_props, merge) = split_entity(&chunk.entity);
 
     // Same recovery rule as the node phase: an unknown fate is resolved against
     // the ledger, never guessed at.
@@ -212,10 +213,13 @@ async fn load_chunk(
         attempt += 1;
         ctl.lock().unwrap().mark_inflight(&chunk.batch_id)?;
 
-        match neo
-            .write_rels(&rel_type, payload.clone(), &chunk.batch_id, has_props)
-            .await
-        {
+        // MERGE only where resolve proved both endpoints pre-date this run.
+        let outcome = if merge {
+            neo.merge_rels(&rel_type, payload.clone(), &chunk.batch_id, has_props).await
+        } else {
+            neo.write_rels(&rel_type, payload.clone(), &chunk.batch_id, has_props).await
+        };
+        match outcome {
             Outcome::Committed(eids) => {
                 // The batch committed either way, so it must be recorded as such
                 // and never replayed. But a short count means some `MATCH` found
@@ -225,13 +229,20 @@ async fn load_chunk(
                 // — typically stale resolved output against reloaded nodes.
                 // Silently loading a fraction of the relationships is worse than
                 // failing, so the run fails.
-                let short = payload.len() - eids.len();
+                let short = payload.len().saturating_sub(eids.len());
                 ctl.lock()
                     .unwrap()
                     .set_state(&chunk.batch_id, State::Committed, None)?;
                 sweeper.sweep(&chunk.batch_id);
 
-                if short > 0 && skip_missing {
+                if short > 0 && merge {
+                    // Expected: MERGE returns the existing relationship, and a
+                    // pre-existing one is not newly created.
+                    tracing::debug!(
+                        "{rel_type}: {} of {} relationships already existed",
+                        short, payload.len()
+                    );
+                } else if short > 0 && skip_missing {
                     tracing::warn!(
                         "{rel_type}: created {} of {} (on_dangling_rel=skip)",
                         eids.len(),
@@ -293,9 +304,10 @@ async fn load_chunk(
 
 /// `entity` is "TYPE\u{1}p" or "TYPE\u{1}n" — the property shape decided at resolve
 /// time so the loader does not have to re-inspect the data.
-fn split_entity(entity: &str) -> (String, bool) {
+fn split_entity(entity: &str) -> (String, bool, bool) {
     match entity.split_once('\u{1}') {
-        Some((t, flag)) => (t.to_string(), flag == "p"),
-        None => (entity.to_string(), true),
+        // flag is "p"/"n" for property shape, optionally suffixed "m" for MERGE
+        Some((t, flag)) => (t.to_string(), flag.starts_with('p'), flag.ends_with('m')),
+        None => (entity.to_string(), true, false),
     }
 }

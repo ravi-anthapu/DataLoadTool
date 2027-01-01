@@ -318,6 +318,46 @@ impl Neo {
         self.run_returning_eids(q).await
     }
 
+    /// Day-1 variant: MERGE rather than CREATE, for a `unique_pair` type whose
+    /// endpoints both pre-date this run and may therefore already be connected.
+    ///
+    /// MERGE between two nodes that are already bound by elementId walks the
+    /// smaller endpoint's relationship chain — it needs no index, which is the
+    /// whole reason this is affordable. `SET r += props` updates an existing
+    /// relationship's properties rather than replacing them.
+    ///
+    /// Batches are homogeneous by construction: resolve decides CREATE or MERGE
+    /// per batch, so this never mixes with the create path.
+    pub async fn merge_rels(
+        &self,
+        rel_type: &str,
+        rows: Vec<Value>,
+        batch_id: &str,
+        has_props: bool,
+    ) -> Outcome {
+        let t = rel_type.replace('`', "");
+        let set_clause = if has_props { "SET r += row.props" } else { "" };
+        let ledger = if self.ledger {
+            format!("CREATE (:{LEDGER_LABEL} {{batchId: $bid}})")
+        } else {
+            String::new()
+        };
+        let cypher = format!(
+            "UNWIND $rows AS row
+             MATCH (a) WHERE elementId(a) = row.s
+             MATCH (b) WHERE elementId(b) = row.e
+             MERGE (a)-[r:`{t}`]->(b)
+             {set_clause}
+             WITH collect(elementId(r)) AS eids
+             {ledger}
+             RETURN eids"
+        );
+        let q = query(&cypher)
+            .param("rows", json_list(&rows))
+            .param("bid", batch_id);
+        self.run_returning_eids(q).await
+    }
+
     /// Create one batch of relationships between already-known elementIds.
     ///
     /// `has_props` selects the property-less fast path (../PLAN.md §6): when a type

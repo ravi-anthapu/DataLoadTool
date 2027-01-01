@@ -207,15 +207,17 @@ fn write_model(base: &Path) -> Result<()> {
   ],
 
   "relationships": [
-    { "type": "FIRST_ENCOUNTER", "startLabel": "Patient",   "endLabel": "Encounter", "shape": "chain" },
-    { "type": "LAST_ENCOUNTER",  "startLabel": "Patient",   "endLabel": "Encounter", "shape": "chain" },
+    { "type": "FIRST_ENCOUNTER", "startLabel": "Patient",   "endLabel": "Encounter",
+      "shape": "chain", "cardinality": "unique_pair" },
+    { "type": "LAST_ENCOUNTER",  "startLabel": "Patient",   "endLabel": "Encounter",
+      "shape": "chain", "cardinality": "unique_pair" },
     { "type": "NEXT",            "startLabel": "Encounter", "endLabel": "Encounter",
       "shape": "chain", "cardinality": "unique_pair" },
     { "type": "HAS_DIAGNOSIS",   "startLabel": "Encounter", "endLabel": "Diagnosis",
       "shape": "hub_dimension", "hotSide": "end",
       "properties": { "primary": { "type": "boolean" } } },
     { "type": "HAS_PROVIDER",    "startLabel": "Encounter", "endLabel": "Provider",
-      "shape": "hub_dimension", "hotSide": "end" }
+      "shape": "hub_dimension", "hotSide": "end", "cardinality": "unique_pair" }
   ]
 }
 "#,

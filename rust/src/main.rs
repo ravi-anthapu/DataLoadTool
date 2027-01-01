@@ -6,6 +6,7 @@
 mod config;
 mod control;
 mod datagen;
+mod day1;
 mod doctor;
 mod idmap;
 mod model;
@@ -110,6 +111,12 @@ enum Command {
     /// Show the planned waves and partitioning without loading
     Plan,
 
+    /// Rebuild the key -> id map from nodes already in the database (Day-1)
+    ///
+    /// Needed only when the persisted id map is unavailable. Requires
+    /// pk_field and surrogate_template on each [[nodes]] source.
+    SyncIds,
+
     /// Emit a machine-readable record of what the last run actually did
     ///
     /// Feeds the advisor's registry (AGENT-PLAN.md §9). Reports measurements
@@ -154,6 +161,7 @@ async fn main() -> Result<()> {
         Command::LoadRels => rels::run(&cfg).await,
         Command::Plan => planner::show(&cfg),
         Command::RunRecord => record::run(&cfg),
+        Command::SyncIds => day1::sync_ids(&cfg).await,
         Command::Verify => verify::run(&cfg).await,
         Command::Finalize { create_indexes } => verify::finalize(&cfg, create_indexes).await,
         Command::Reset { yes } => verify::reset(&cfg, yes).await,
