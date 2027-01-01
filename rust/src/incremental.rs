@@ -133,7 +133,16 @@ fn render(template: &str, props: &serde_json::Map<String, serde_json::Value>) ->
 /// Indexing it to get deduplication would cost far more than it saves —
 /// measured elsewhere at 30 minutes versus 8 hours for a billion nodes.
 pub fn resolvable(src: &NodeSrc, model: &crate::model::Model) -> bool {
-    src.indexed.unwrap_or_else(|| model.should_index(&src.label))
+    anchored(src) || src.indexed.unwrap_or_else(|| model.should_index(&src.label))
+}
+
+/// Located by traversing from its owner rather than by index.
+///
+/// This is how a label can be both temporal — unindexed, unbounded, never
+/// looked up by the application — and still findable by the loader. See
+/// `LocateCfg`.
+pub fn anchored(src: &NodeSrc) -> bool {
+    src.locate.as_ref().map(|l| l.strategy == "anchor").unwrap_or(false)
 }
 
 /// Every key the incremental feed actually references, per label.
@@ -153,9 +162,17 @@ fn feed_keys(
         if !resolvable(src, model) {
             continue;
         }
-        let (Some(pk), Some(tmpl)) = (&src.pk_field, &src.surrogate_template) else {
-            continue;
+        let Some(tmpl) = &src.surrogate_template else { continue };
+        let anchor = anchored(src);
+        // An anchored label is matched by rendering its surrogate from the
+        // properties of whatever the traversal returns, so there is no pk to
+        // search on and none is required.
+        let pk = match (&src.pk_field, anchor) {
+            (Some(pk), _) => pk.clone(),
+            (None, true) => String::new(),
+            (None, false) => continue,
         };
+        let pk = &pk;
         let e = want.entry(src.label.clone()).or_default();
         for f in cfg.expand(&src.files)? {
             let file = f.to_string_lossy().to_string();
@@ -177,9 +194,7 @@ fn feed_keys(
                         invert(tmpl, k)
                             .and_then(|kv| kv.into_iter().find(|(n, _)| n == pk).map(|(_, v)| v))
                     });
-                if let Some(pkv) = pkv {
-                    e.insert(k.to_string(), pkv);
-                }
+                e.insert(k.to_string(), pkv.unwrap_or_default());
             }
         }
     }
@@ -557,8 +572,34 @@ async fn sync_from_feed(
     let batch = cfg.incremental.sync_batch_rows.max(1);
     let mut grand = 0usize;
 
-    for (label, keys) in &want {
+    // Indexed labels first, anchored ones second. An anchored label is reached
+    // by traversing from its owner, so the owner has to be in the map before
+    // the traversal can start — the ordering is a dependency, not a
+    // preference.
+    let mut order: Vec<&String> = want.keys().collect();
+    order.sort_by_key(|l| {
+        cfg.nodes
+            .iter()
+            .find(|n| &&n.label == l)
+            .map(|n| anchored(n) as u8)
+            .unwrap_or(0)
+    });
+
+    for label in order {
+        let keys = &want[label];
         let Some(src) = cfg.nodes.iter().find(|n| &n.label == label) else { continue };
+
+        if let Some(loc) = src.locate.as_ref().filter(|_| anchored(src)) {
+            let n = locate_by_anchor(cfg, neo, src, loc, ids, keys).await?;
+            tracing::info!(
+                "{label}: {n} of {} referenced keys located via {} from its owner \
+                 (no index)",
+                keys.len(),
+                loc.via
+            );
+            grand += n;
+            continue;
+        }
         let pk = src.pk_field.clone().unwrap_or_default();
 
         // Choose per label rather than globally. Seeking is proportional to the
@@ -659,6 +700,119 @@ async fn sync_from_feed(
 
 /// Read one label in full and record every key it yields. Used when seeking
 /// would cost more than scanning — see the choice in `sync_from_feed`.
+/// Locate unindexed nodes by traversing from their owners.
+///
+/// One hop per owner, no index and no scan. `window` walks further back along
+/// the chain when the feed can be a period or two late.
+///
+/// The surrogate is rebuilt from the located node's own properties, which is
+/// what lets the result be matched against the feed's keys — the same
+/// `surrogate_template` inversion used everywhere else, run forwards.
+async fn locate_by_anchor(
+    cfg: &Config,
+    neo: &Neo,
+    src: &NodeSrc,
+    loc: &crate::config::LocateCfg,
+    ids: &Arc<Mutex<MemoryResolver>>,
+    wanted: &BTreeMap<String, String>,
+) -> Result<usize> {
+    let tmpl = src.surrogate_template.as_ref().ok_or_else(|| {
+        anyhow!("{}: locate = anchor needs surrogate_template", src.label)
+    })?;
+    let names = placeholders(tmpl);
+    if names.is_empty() {
+        return Err(anyhow!(
+            "{}: surrogate_template {tmpl:?} has no placeholders, so a located \
+             node cannot be matched back to a feed key",
+            src.label
+        ));
+    }
+
+    // Owners referenced by this label's rows, resolved by the earlier phase.
+    let of = src.owner_field.as_deref().ok_or_else(|| {
+        anyhow!("{}: locate = anchor needs owner_field", src.label)
+    })?;
+    let mut owner_ids: Vec<String> = Vec::new();
+    {
+        let guard = ids.lock().unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for f in cfg.expand(&src.files)? {
+            let file = f.to_string_lossy().to_string();
+            let len = std::fs::metadata(&f)?.len();
+            for row in crate::scan::read_chunk(&file, 0, len)? {
+                let Some(k) = row.get(of).and_then(|v| v.as_str()) else { continue };
+                if !seen.insert(k.to_string()) {
+                    continue;
+                }
+                if let Some(id) = guard.get(k) {
+                    owner_ids.push(id.to_string());
+                }
+            }
+        }
+    }
+    if owner_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let via = loc.via.replace('`', "");
+    let back = loc
+        .back_via
+        .clone()
+        .or_else(|| src.chain.as_ref().map(|c| c.next.clone()))
+        .unwrap_or_else(|| via.clone())
+        .replace('`', "");
+    let ret = names
+        .iter()
+        .enumerate()
+        .map(|(i, p)| format!("m.`{}` AS p{i}", p.replace('`', "")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let walk = if loc.window > 0 {
+        format!("MATCH (m)-[:`{back}`*0..{}]->(tail)", loc.window)
+    } else {
+        "WITH tail AS m".into()
+    };
+    let cypher = format!(
+        "UNWIND $owners AS oid
+         MATCH (o) WHERE elementId(o) = oid
+         MATCH (o)-[:`{via}`]->(tail)
+         {walk}
+         RETURN DISTINCT {ret}, elementId(m) AS eid"
+    );
+
+    let mut found = 0usize;
+    for part in owner_ids.chunks(cfg.incremental.sync_batch_rows.max(1)) {
+        let mut r = neo
+            .graph
+            .execute(query(&cypher).param("owners", part.to_vec()))
+            .await?;
+        while let Some(row) = r.next().await? {
+            let Ok(eid) = row.get::<String>("eid") else { continue };
+            let mut m = serde_json::Map::new();
+            for (i, name) in names.iter().enumerate() {
+                let col = format!("p{i}");
+                let v = match row.get::<String>(&col) {
+                    Ok(s) => Some(serde_json::Value::String(s)),
+                    Err(_) => row.get::<i64>(&col).ok().map(serde_json::Value::from),
+                };
+                if let Some(v) = v {
+                    m.insert(name.clone(), v);
+                }
+            }
+            if let Some(key) = render(tmpl, &m) {
+                ids.lock().unwrap().put_existing(&key, &eid);
+                // The traversal returns every owner's tail, including owners
+                // whose tail this feed does not mention. Those are harmless in
+                // the map but are not hits.
+                if wanted.contains_key(&key) {
+                    found += 1;
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
 async fn scan_label(
     neo: &Neo,
     src: &NodeSrc,

@@ -115,54 +115,74 @@ pointer move is atomic with the append and cannot interleave with another owner'
 | | |
 |---|---|
 | `order_by` must be present on every member row | a member with no position cannot be placed, and guessing silently reorders a timeline. This is an error, not a warning |
-| the owner label must be indexed | it is the anchor the whole scheme hangs from. An unresolvable owner is an error — its members are already committed and would be orphaned |
+| the owner label must be *locatable* | indexed, or anchored from its own owner. It is what the whole scheme hangs from, so an unresolvable owner is an error — its members are already committed and would be orphaned |
 | the owner surrogate must be recoverable | an owner arrives as a bare surrogate with no property row, so `surrogate_template` must yield something searchable: `surrogate_template = "C-{custId}"` with `pk_field = "custId"`, or `store_key = true` with `pk_field = "nodeKey"` |
 | `latest` is required once incremental is on | without it there is no route to the existing tail, and a second disconnected chain would be started |
 | the feed carries only new members | unindexed labels are not deduplicated. Re-feeding duplicates them |
 
 ---
 
-## Two-level chains
+## Two-level chains, and the anchoring temporal node
 
 Reference model 3 is `Customer → Day → Event`: days chained per customer, events chained
-per day. It is Format B twice, and it works — with one modelling decision that is easy to
-get wrong.
+per day. It is Format B twice, plus one role that neither of the other models needs.
+
+`Day` is still a **temporal** node. There is one per customer per period and the count
+grows for as long as the system runs — at 100M customers that is **36.5 billion `Day`
+nodes for a single year of history**, so indexing it is not a 1% overhead, it is an index
+larger than most people's entire graph.
+
+But unlike `Event`, `Day` **must be checked**: events arrive for a day that is already
+there. That makes it a third thing, distinct from both the indexed context labels and the
+pure temporal ones:
+
+| | pure temporal | anchoring temporal |
+|---|---|---|
+| example | `Event`, `Encounter` | `Day` |
+| indexed | no | no |
+| checked for existence | **no** — always new | **yes** |
+| found by | nothing | traversing the owner's `LATEST` pointer |
+
+It is found the same way the chain finds its own tail — one hop from the indexed owner:
 
 ```toml
 [[nodes]]
-label   = "Day"
-indexed = true          # <- this
-[nodes.chain]
-order_by = "date"
-next = "NEXT_DAY"
-first = "FIRST_DAY"
-latest = "LATEST_DAY"
+label              = "Day"
+owner_field        = "ownerKey"
+surrogate_template = "D-{custId}-{date}"   # rebuildable from the node's own properties
 
-[[nodes]]
-label = "Event"         # not indexed: these are the temporal nodes
-[nodes.chain]
-order_by = "ts"
-next = "NEXT"
-first = "FIRST_EVENT"
-latest = "LATEST_EVENT"
+[nodes.locate]
+strategy = "anchor"
+via      = "LATEST_DAY"    # the owner's pointer
+window   = 0               # 0 = the chain tail only
 ```
 
-**The intermediate level is a context node, not a temporal one.** `Day` has an owner, so
-the default policy treats it as temporal and leaves it unindexed — and then "add events
-to a day that already exists" becomes unsatisfiable, because the day cannot be found and
-a duplicate is created instead.
+The located node's surrogate is rebuilt from its stored properties and compared with the
+feed key, so **a `Day` is reused only when it carries the same information** — otherwise
+it is a new period and a new node. That is also why `surrogate_template` must be
+renderable from properties the node actually has: `"D-{custId}-{date}"` works,
+`"D-0000-004"` built from positional counters cannot be reconstructed and every located
+node would be silently discarded.
 
-The 100:1 argument that justifies leaving temporal nodes unindexed does not apply to the
-middle of a chain of chains. There is one `Day` per customer per day but hundreds of
-`Event`s inside it, so indexing `Day` costs on the order of 1% of the load and buys the
-only thing that makes the model loadable incrementally.
+### Anchoring is a claim about the feed, not the model
 
-> **Index the level you have to locate. Derive the level you never locate.**
+`window` is how far back along the chain to look. `0` is correct only if the feed always
+targets the newest period.
+
+| feed behaviour | setting |
+|---|---|
+| strictly in order | `window = 0` |
+| up to *n* periods late | `window >= n` |
+| can touch arbitrary history (backfill, corrections) | **cannot anchor** — index the label, or run backfill as a separate job |
+
+Too small a window does not fail: late data quietly creates a second parent for a period
+that already exists. Declare the arrival pattern in the model
+(`consumption.arrival`) so it can be checked rather than assumed — see the agent's
+[model-rationale](../NeoModelAgent/reference/model-rationale.md) and
+`validate_model.py` rules A1/A2.
 
 A re-fed member that already exists is handled: the spine edge is MERGEd rather than
 created when both endpoints pre-date the run, and the tail is never linked to itself.
-
----
 
 ## Measured
 
@@ -185,10 +205,20 @@ Reference model 3 (Customer → Day → Event):
 |---|---|---|
 | feed | 50 customers, 250 days, 2,500 events | 50 days (10 pre-existing), 430 events |
 | relationship rows in the feed | **0** | **0** |
+| indexes on `Day` | **0** | **0** |
 | derived | 2,450 edges, 300 anchors | 410 edges, 70 anchors |
 
+Run with no index on `Day` at all — it is located by `LATEST_DAY` from the indexed
+`Customer`:
+
+```
+INFO  Day: 20 of 50 referenced keys located via LATEST_DAY from its owner (no index)
+```
+
 Result: 50 day-chains holding all 290 days, 290 event-chains holding all 2,930 events,
-every tail matching its pointer, 0 self-loops, 0 duplicate edges, 0 out-of-order edges.
+every `(customer, date)` pair appearing exactly once, the 10 re-fed days **reused** rather
+than duplicated (13 events each: 10 initial + 3 new), 0 self-loops, 0 duplicate edges,
+0 out-of-order edges.
 
 ---
 
@@ -200,7 +230,9 @@ Is the relationship stated by a foreign key ETL already has?
   no, it is positional (next / previous / first / latest within a parent)
       -> Format B. Emit owner + order, derive the rest.
          Is the parent itself a chain member?
-           yes -> index the parent. It is a context node.
+           yes -> it is an ANCHORING TEMPORAL node. Do not index it.
+                  Locate it with [nodes.locate] via the owner's LATEST pointer,
+                  and declare how late the feed can be.
 ```
 
 Mixing is normal and expected: model 2 uses Format B for the encounter chain and Format A

@@ -305,6 +305,10 @@ pub struct NodeSrc {
     /// relationship rows use. Placeholders name properties.
     #[serde(default)]
     pub surrogate_template: Option<String>,
+    /// How an existing node of this label is found on an incremental load.
+    /// Unset means "by index if indexed, otherwise not at all".
+    #[serde(default)]
+    pub locate: Option<LocateCfg>,
     /// Declare this node source as a chain (timeline) and let the loader
     /// derive its `NEXT` spine and pointers. See `chain.rs`.
     #[serde(default)]
@@ -319,6 +323,41 @@ pub struct NodeSrc {
     /// can deduplicate would cost more than the load itself.
     #[serde(default)]
     pub indexed: Option<bool>,
+}
+
+/// How to find an existing node of a label that is *not* indexed.
+///
+/// The default rule — look up only what is indexed — leaves a gap in the
+/// middle of a chain of chains. `Day` in `Customer -> Day -> Event` is still a
+/// temporal node: there is one per customer per period and the count grows
+/// without bound, so indexing it is exactly the cost this loader exists to
+/// avoid. But events arriving for a day that already exists have to find it.
+///
+/// The way out is the same one the chain itself uses. A `Day` is one hop from
+/// an indexed `Customer` along the `LATEST_DAY` pointer, so it can be located
+/// by traversal instead of by index — O(1) per owner, no index, no scan.
+///
+/// This is only sound when the feed targets the tail of the chain. That is a
+/// property of how the data *arrives*, not of the model, which is why it has
+/// to be declared rather than inferred: an append-only stream in time order is
+/// safe at `window = 0`, a feed that can be a few periods late needs a larger
+/// window, and a feed that can touch arbitrary history cannot be anchored at
+/// all and the label has to be indexed.
+#[derive(Debug, Deserialize, Clone)]
+pub struct LocateCfg {
+    /// `anchor` — traverse from the owner. (`index` is the default behaviour
+    /// and needs no declaration.)
+    pub strategy: String,
+    /// The owner's pointer to traverse, normally the chain's `latest`.
+    pub via: String,
+    /// How far back along the chain to look from the pointer's target. 0 means
+    /// the tail only, which fits a strictly in-order feed.
+    #[serde(default)]
+    pub window: usize,
+    /// The chain relationship walked backwards to reach earlier members.
+    /// Defaults to the member's own `[nodes.chain] next`.
+    #[serde(default)]
+    pub back_via: Option<String>,
 }
 
 /// A chain (timeline) of temporal nodes within one owner.
