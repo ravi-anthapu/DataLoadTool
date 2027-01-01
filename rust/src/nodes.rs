@@ -35,7 +35,7 @@ pub async fn run(cfg: &Config) -> Result<()> {
     // Stamp this id map so a resolved dataset can be checked against it later.
     let generation = MemoryResolver::generation(&cfg.path(&cfg.storage.id_map))?;
     tracing::debug!("id map generation {generation}");
-    crate::day1::require_fresh_sync(cfg)?;
+    crate::incremental::require_fresh_sync(cfg)?;
     let neo = Neo::connect_waiting(cfg).await?;
     if cfg.safety.ledger {
         neo.ensure_ledger_index().await?;
@@ -68,11 +68,11 @@ pub async fn run(cfg: &Config) -> Result<()> {
         crate::record::capture_server_facts(cfg, &g, &neo).await;
     }
 
-    if cfg.day1.enabled {
+    if cfg.incremental.enabled {
         let g = ids.lock().unwrap();
         let (loaded, pre) = g.count_by_origin();
         tracing::info!(
-            "day1: incremental mode — id map holds {} keys ({loaded} loaded, {pre} pre-existing)",
+            "incremental mode — id map holds {} keys ({loaded} loaded, {pre} pre-existing)",
             g.len()
         );
         if !g.is_incremental() {
@@ -83,8 +83,8 @@ pub async fn run(cfg: &Config) -> Result<()> {
         }
     }
 
-    if cfg.day1.enabled {
-        crate::day1::validate_surrogates(cfg, &ids.lock().unwrap())?;
+    if cfg.incremental.enabled {
+        crate::incremental::validate_surrogates(cfg, &ids.lock().unwrap())?;
 
         // Unindexed labels are never looked up, so every row becomes a new
         // node. That is the intended trade — indexing them to get
@@ -94,7 +94,7 @@ pub async fn run(cfg: &Config) -> Result<()> {
         let always_new: Vec<&str> = cfg
             .nodes
             .iter()
-            .filter(|n| !crate::day1::resolvable(n, &model))
+            .filter(|n| !crate::incremental::resolvable(n, &model))
             .map(|n| n.label.as_str())
             .collect();
         if !always_new.is_empty() {
@@ -172,7 +172,7 @@ pub async fn run(cfg: &Config) -> Result<()> {
             let sw = sweeper.clone();
             let retries = cfg.safety.max_retries;
             let trust = trust_ledger;
-            let skip_existing = cfg.day1.enabled && cfg.day1.skip_existing_nodes;
+            let skip_existing = cfg.incremental.enabled && cfg.incremental.skip_existing_nodes;
             let window = parse_duration(&cfg.safety.unavailable_window);
             let probe = parse_duration(&cfg.safety.probe_interval);
 

@@ -16,8 +16,10 @@ pub struct Config {
     pub storage: StorageCfg,
     #[serde(default)]
     pub safety: SafetyCfg,
-    #[serde(default)]
-    pub day1: Day1Cfg,
+    /// Incremental ("Day 1") loading. `[day1]` is still accepted as the
+    /// section name so existing configs keep working.
+    #[serde(default, alias = "day1")]
+    pub incremental: IncrementalCfg,
     #[serde(default)]
     pub nodes: Vec<NodeSrc>,
     #[serde(default)]
@@ -192,7 +194,7 @@ pub fn parse_duration(s: &str) -> std::time::Duration {
 ///
 /// Off by default. A Day-0 load must not pay for any of this.
 #[derive(Debug, Deserialize, Clone)]
-pub struct Day1Cfg {
+pub struct IncrementalCfg {
     #[serde(default)]
     pub enabled: bool,
     /// Skip node rows whose key is already in the id map.
@@ -228,7 +230,7 @@ pub struct Day1Cfg {
     pub sync_batch_rows: usize,
 }
 
-impl Default for Day1Cfg {
+impl Default for IncrementalCfg {
     fn default() -> Self {
         Self {
             enabled: false,
@@ -303,6 +305,10 @@ pub struct NodeSrc {
     /// relationship rows use. Placeholders name properties.
     #[serde(default)]
     pub surrogate_template: Option<String>,
+    /// Declare this node source as a chain (timeline) and let the loader
+    /// derive its `NEXT` spine and pointers. See `chain.rs`.
+    #[serde(default)]
+    pub chain: Option<ChainCfg>,
     /// Whether this label is indexed — which also decides whether an
     /// incremental load looks it up at all. Unset = use the model
     /// (temporal/owned labels are not indexed; see `Model::should_index`).
@@ -313,6 +319,31 @@ pub struct NodeSrc {
     /// can deduplicate would cost more than the load itself.
     #[serde(default)]
     pub indexed: Option<bool>,
+}
+
+/// A chain (timeline) of temporal nodes within one owner.
+///
+/// Declaring this replaces three relationship feeds with an ordering field.
+/// ETL stops emitting `NEXT`, the head pointer and the tail pointer; the
+/// loader derives all three from each member's owner and position.
+#[derive(Debug, Deserialize, Clone)]
+pub struct ChainCfg {
+    /// Field giving each member its position within its owner's chain —
+    /// a sequence number or a timestamp. Looked up on the row, then in its
+    /// property map.
+    pub order_by: String,
+    /// The spine relationship, member to next member.
+    pub next: String,
+    /// Stable pointer from owner to the chain's first member. Created once,
+    /// when the chain begins; never moved.
+    #[serde(default)]
+    pub first: Option<String>,
+    /// Moving pointer from owner to the chain's current last member. Deleted
+    /// and recreated on every load that extends the chain — and the only route
+    /// back to the existing tail, which is unindexed and so cannot be looked
+    /// up. Required once `[day1]` is enabled.
+    #[serde(default)]
+    pub latest: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]

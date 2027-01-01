@@ -391,17 +391,23 @@ which is entirely reasonable given how coarse the steps are.
 
 ---
 
-## Incremental (Day-1) loads
+## Incremental loads (Day 1)
 
-Off by default. Enable with `[day1] enabled = true`, then:
+> **Terminology.** The **initial load** (also called *Day 0*) is the first bulk load into
+> an empty or unrelated graph. An **incremental load** (also called *Day 1*) is every
+> load after it. Both names are used interchangeably here and in the config — the
+> `[incremental]` section is also accepted as `[day1]`.
+
+
+Off by default. Enable with `[incremental] enabled = true`, then:
 
 ```bash
 dlt --config $CFG sync-ids     # rebuild the id map from the database — required
 dlt --config $CFG load         # skip existing nodes, MERGE pairs that may connect
 ```
 
-`sync-ids` is not optional and not a fallback. Day-1 is treated as independent of any
-earlier load, because the graph may have changed in between and Neo4j reuses element ids
+`sync-ids` is not optional and not a fallback. An incremental load is treated as
+independent of any earlier load, because the graph may have changed in between and Neo4j reuses element ids
 after deletion — an inherited map can point at the wrong node rather than at nothing.
 
 **Only indexed labels are looked up.** Everything else is treated as new, because the
@@ -411,9 +417,10 @@ incremental feed must carry only new rows for temporal labels, since nothing wil
 deduplicate them. To override, set `indexed = true` on the source and create the index.
 
 It also means a relationship cannot point *back* at an unindexed node that is already in
-the graph — extending an existing encounter chain, for example. Those rows are rejected
-with a warning rather than dropped. Group each owner's chain into a single feed, or
-anchor it from the indexed context node.
+the graph — extending an existing encounter chain, for example. For timelines, declare
+`[nodes.chain]` and let the loader derive `NEXT` and the head/tail pointers instead of
+feeding them: see [`INPUT-FORMATS.md`](INPUT-FORMATS.md). That is the supported way to
+extend a chain across loads.
 
 Each looked-up `[[nodes]]` source needs a way back from a stored node to the key the
 feed uses:

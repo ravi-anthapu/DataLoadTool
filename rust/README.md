@@ -182,16 +182,23 @@ active transactions and warns rather than refusing:
 [INFO] concurrent transactions            none — the loader has the database to itself
 ```
 
-## Day-1 (incremental) loading
+## Incremental loading (Day 1)
 
-Opt-in via `[day1] enabled = true`. Off by default — a Day-0 load pays nothing for it.
+> **Terminology.** The **initial load** (also called *Day 0*) is the first bulk load into
+> an empty or unrelated graph. An **incremental load** (also called *Day 1*) is every
+> load after it. Both names are used interchangeably here and in the config — the
+> `[incremental]` section is also accepted as `[day1]`.
 
-**Day-1 is treated as independent of Day-0, not layered on it.** The graph may have
+
+Opt-in via `[incremental] enabled = true`. Off by default — an initial load pays
+nothing for it.
+
+**An incremental load is treated as independent of the initial load, not layered on it.** The graph may have
 changed in between: other writers, deletions, a restore. And because Neo4j reuses
 element ids after deletion, an inherited id map is worse than no map — a stale entry can
 point at a *different* node that now occupies that id, and relationships would be
 attached to it silently. So `sync-ids` discards the old map and rebuilds it from the
-database, and a Day-1 load refuses to start without one.
+database, and an incremental load refuses to start without one.
 
 ```bash
 dlt --config cfg.toml sync-ids      # fresh map from the database
@@ -200,11 +207,11 @@ dlt --config cfg.toml load          # skips what exists, MERGEs what may already
 
 | Setting | Default | |
 |---|---|---|
-| `day1.enabled` | `false` | master switch |
-| `day1.require_sync` | `true` | refuse to load without a fresh `sync-ids` |
-| `day1.skip_existing_nodes` | `true` | a key already in the map is already in the graph |
-| `day1.merge_existing_pairs` | `true` | MERGE when both endpoints pre-date this run |
-| `day1.validate_surrogates` | `true` | sample the feed against the map before loading |
+| `incremental.enabled` | `false` | master switch |
+| `incremental.require_sync` | `true` | refuse to load without a fresh `sync-ids` |
+| `incremental.skip_existing_nodes` | `true` | a key already in the map is already in the graph |
+| `incremental.merge_existing_pairs` | `true` | MERGE when both endpoints pre-date this run |
+| `incremental.validate_surrogates` | `true` | sample the feed against the map before loading |
 
 ### Only indexed labels are looked up
 
@@ -250,35 +257,21 @@ If a label genuinely needs deduplicating, opt in explicitly — set `indexed = t
 create the index. `sync-ids` verifies the index exists and warns loudly if it does not,
 because a missing one silently turns every seek into a label scan.
 
-#### The one case this rule cannot serve: extending an existing chain
+#### Extending an existing chain
 
 A relationship whose endpoint is an unindexed node *already in the graph* cannot be
-resolved, because resolving it is exactly the lookup that was ruled out. Concretely:
-appending today's encounter to a patient's existing chain needs
-`(yesterday's Encounter)-[:NEXT]->(today's)`, and yesterday's encounter is not in the
-feed and not findable.
+resolved from a feed, because resolving it is exactly the lookup this rule forbids.
+Appending today's encounter to a patient's existing chain needs
+`(yesterday's Encounter)-[:NEXT]->(today's)`, and yesterday's encounter is neither in the
+feed nor findable.
 
-These rows are **rejected with a warning**, never silently dropped — `on_dangling_rel`
-governs it, and the default is `reject`:
+**This is what derived chains solve.** Declare `[nodes.chain]` and the loader approaches
+from the other side — one hop from the indexed owner to the tail — instead of trying to
+look the tail up. See [`../INPUT-FORMATS.md`](../INPUT-FORMATS.md).
 
-```
-WARN  NEXT: 14 dangling relationship rows (rejected)
-INFO  resolve complete: 58298 rows, 14 dangling
-```
-
-Three ways to handle it, cheapest first:
-
-1. **Emit chains whole per owner.** If ETL groups a patient's encounters into one feed,
-   a chain never spans loads. This is usually free to arrange and is what the
-   owner-grouped batching already assumes.
-2. **Re-anchor from the context node** instead of from the previous encounter — keep the
-   chain reachable via `(:Patient)-[:LAST_ENCOUNTER]->(:Encounter)` and let ETL target
-   the patient, which *is* indexed.
-3. **Index the label** (`indexed = true`), accepting the load cost, if neither fits.
-
-Resolving an unindexed endpoint by traversing one hop from its indexed owner is the
-natural fourth option and is not implemented — it needs the model to declare which
-relationship anchors the chain.
+If a chain is fed as explicit relationship rows instead, those rows are **rejected with a
+warning**, never silently dropped — `on_dangling_rel` governs it and the default is
+`reject`.
 
 ### Finding an existing node
 
@@ -300,7 +293,7 @@ many seeks.
 
 If the surrogate is not derivable from any stored property — common, since ETL
 surrogates are often positional — set `store_key = true` and use
-`surrogate_template = "{nodeKey}"`. **This is a Day-0 decision**: a label whose surrogate
+`surrogate_template = "{nodeKey}"`. **This is an initial-load decision**: a label whose surrogate
 is neither derivable nor stored cannot be deduplicated later, whatever its index.
 
 ### Relationship routing

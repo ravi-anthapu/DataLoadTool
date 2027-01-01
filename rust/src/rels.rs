@@ -14,13 +14,13 @@ use crate::parquet_io;
 use crate::scan;
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 
 pub async fn run(cfg: &Config) -> Result<()> {
     let ctl = Arc::new(Mutex::new(Control::open(&cfg.path(&cfg.storage.control_db))?));
-    crate::day1::require_fresh_sync(cfg)?;
+    crate::incremental::require_fresh_sync(cfg)?;
     let neo = Neo::connect_waiting(cfg).await?;
     if cfg.safety.ledger {
         neo.ensure_ledger_index().await?;
@@ -95,6 +95,14 @@ pub async fn run(cfg: &Config) -> Result<()> {
         );
 
         let sem = Arc::new(Semaphore::new(cfg.concurrency.rel_workers));
+        // Chain definitions are needed inside the spawned tasks; lift them out
+        // of `cfg` so the tasks do not have to borrow it.
+        let chains: Arc<HashMap<String, crate::config::ChainCfg>> = Arc::new(
+            cfg.nodes
+                .iter()
+                .filter_map(|n| n.chain.clone().map(|c| (n.label.clone(), c)))
+                .collect(),
+        );
         let mut tasks = tokio::task::JoinSet::new();
 
         for (_part, chunks) in partitions {
@@ -102,6 +110,7 @@ pub async fn run(cfg: &Config) -> Result<()> {
             let neo = neo.clone();
             let ctl = ctl.clone();
             let sw = sweeper.clone();
+            let chains = chains.clone();
             let retries = cfg.safety.max_retries;
             let skip_missing = cfg.safety.on_dangling_rel == "skip";
             let trust = trust_ledger;
@@ -114,7 +123,7 @@ pub async fn run(cfg: &Config) -> Result<()> {
                 let mut failed = 0usize;
                 // Sequential within the partition — see the module comment.
                 for c in chunks {
-                    match load_chunk(&neo, &ctl, &sw, &c, retries, skip_missing, window, probe, trust).await {
+                    match load_chunk(&chains, &neo, &ctl, &sw, &c, retries, skip_missing, window, probe, trust).await {
                         Ok(()) => ok += 1,
                         Err(e) => {
                             failed += 1;
@@ -154,7 +163,9 @@ pub async fn run(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn load_chunk(
+    chains: &HashMap<String, crate::config::ChainCfg>,
     neo: &Neo,
     ctl: &Arc<Mutex<Control>>,
     sweeper: &Sweeper,
@@ -197,10 +208,15 @@ async fn load_chunk(
     } else {
         scan::read_chunk(&chunk.file, chunk.start_off, chunk.end_off)?
     };
+    // Chain anchors are not edge rows: they carry {owner, head, tail} and drive
+    // a pointer move rather than a CREATE, so they pass through untouched.
+    let is_anchor = rel_type.starts_with(crate::chain::ANCHOR);
     let payload: Vec<Value> = rows
         .iter()
         .map(|r| {
-            if has_props {
+            if is_anchor {
+                r.clone()
+            } else if has_props {
                 json!({"s": r.get("s"), "e": r.get("e"), "props": r.get("props").cloned().unwrap_or(json!({}))})
             } else {
                 json!({"s": r.get("s"), "e": r.get("e")})
@@ -216,6 +232,18 @@ async fn load_chunk(
         // MERGE only where resolve proved both endpoints pre-date this run.
         let outcome = if merge {
             neo.merge_rels(&rel_type, payload.clone(), &chunk.batch_id, has_props).await
+        } else if let Some(label) = rel_type.strip_prefix(crate::chain::ANCHOR) {
+            let Some(ch) = chains.get(label) else {
+                return Err(anyhow!("{label}: chain anchors resolved but no [nodes.chain]"));
+            };
+            neo.write_chain_anchor(
+                &ch.next,
+                ch.first.as_deref(),
+                ch.latest.as_deref(),
+                payload.clone(),
+                &chunk.batch_id,
+            )
+            .await
         } else {
             neo.write_rels(&rel_type, payload.clone(), &chunk.batch_id, has_props).await
         };
@@ -248,6 +276,13 @@ async fn load_chunk(
                         eids.len(),
                         payload.len()
                     );
+                } else if short > 0 && is_anchor {
+                    return Err(anyhow!(
+                        "{rel_type}: {short} of {} chain owners not found in the \
+                         database. The id map references owners that are not there; \
+                         re-run `sync-ids` and `resolve`.",
+                        payload.len()
+                    ));
                 } else if short > 0 {
                     return Err(anyhow!(
                         "{rel_type}: created only {} of {} relationships — {short} \

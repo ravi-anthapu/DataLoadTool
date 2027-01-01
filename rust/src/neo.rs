@@ -362,6 +362,85 @@ impl Neo {
     ///
     /// `has_props` selects the property-less fast path (../PLAN.md §6): when a type
     /// carries no properties the rows are two id columns and the `SET` is skipped.
+    /// Extend a chain and move its tail pointer, one row per owner.
+    ///
+    /// The whole point of this statement is the `OPTIONAL MATCH` on the tail
+    /// pointer. The chain's existing last member is an unindexed temporal node:
+    /// there is no index to seek it on and the feed does not contain it. But it
+    /// is exactly one hop from the owner, and the owner is indexed and already
+    /// resolved to an elementId. So the node that cannot be looked up is
+    /// reached by traversing to it instead.
+    ///
+    /// `prev IS NULL` distinguishes the two cases without a second round trip:
+    /// no tail pointer means the chain starts here, so the head pointer is
+    /// created; a tail pointer means the chain continues, so the arriving head
+    /// is linked onto it.
+    pub async fn write_chain_anchor(
+        &self,
+        next: &str,
+        first: Option<&str>,
+        latest: Option<&str>,
+        rows: Vec<Value>,
+        batch_id: &str,
+    ) -> Outcome {
+        let n = next.replace('`', "");
+        let mut body = String::from(
+            "UNWIND $rows AS row
+             MATCH (o) WHERE elementId(o) = row.o
+             MATCH (h) WHERE elementId(h) = row.h
+             MATCH (t) WHERE elementId(t) = row.t\n",
+        );
+
+        match latest {
+            Some(l) => {
+                let l = l.replace('`', "");
+                // `prev = h` happens when the feed re-includes the member that
+                // is already the tail — legitimate for an indexed chain level,
+                // where re-feeding is deduplicated rather than duplicated.
+                // Without the guard the tail is linked to itself.
+                body.push_str(&format!(
+                    "OPTIONAL MATCH (o)-[old:`{l}`]->(prev)
+                     FOREACH (p IN CASE WHEN prev IS NULL OR prev = h THEN []
+                                        ELSE [prev] END |
+                       CREATE (p)-[:`{n}`]->(h))\n"
+                ));
+                if let Some(f) = first {
+                    let f = f.replace('`', "");
+                    body.push_str(&format!(
+                        "FOREACH (_ IN CASE WHEN prev IS NULL THEN [1] ELSE [] END |
+                           CREATE (o)-[:`{f}`]->(h))\n"
+                    ));
+                }
+                // Deleting a null relationship is a no-op, so the first load of
+                // a chain needs no special case.
+                body.push_str(&format!("DELETE old\nCREATE (o)-[:`{l}`]->(t)\n"));
+            }
+            // No tail pointer declared: the chain can only ever be written
+            // whole, so there is nothing to find and nothing to move.
+            None => {
+                if let Some(f) = first {
+                    let f = f.replace('`', "");
+                    body.push_str(&format!("CREATE (o)-[:`{f}`]->(h)\n"));
+                }
+            }
+        }
+
+        let cypher = if self.ledger {
+            format!(
+                "{body} WITH collect(elementId(o)) AS eids
+                 CREATE (:{LEDGER_LABEL} {{batchId: $bid}})
+                 RETURN eids"
+            )
+        } else {
+            format!("{body} RETURN collect(elementId(o)) AS eids")
+        };
+
+        let q = query(&cypher)
+            .param("rows", json_list(&rows))
+            .param("bid", batch_id);
+        self.run_returning_eids(q).await
+    }
+
     pub async fn write_rels(
         &self,
         rel_type: &str,

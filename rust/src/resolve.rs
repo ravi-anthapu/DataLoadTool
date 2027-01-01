@@ -58,7 +58,7 @@ pub fn run(cfg: &Config) -> Result<()> {
         let mut dangling = 0i64;
         let mut has_props = false;
         let (mut n_create, mut n_merge) = (0i64, 0i64);
-        let day1 = cfg.day1.enabled && cfg.day1.merge_existing_pairs;
+        let day1 = cfg.incremental.enabled && cfg.incremental.merge_existing_pairs;
         let declared = model.rel(&tp.rel_type).and_then(|r| r.cardinality.clone());
         let unique_pair = declared.as_deref() == Some("unique_pair");
         // On Day-1 an undeclared cardinality is not a neutral default: it means
@@ -195,12 +195,17 @@ pub fn run(cfg: &Config) -> Result<()> {
         );
     }
 
+    // Derived chains come last: the anchor wave runs after every ordinary
+    // relationship type, so a chain's spine is complete before its pointer moves.
+    let anchor_wave = plans.iter().map(|p| p.wave).max().unwrap_or(0) + 1;
+    grand_total += crate::chain::derive(cfg, &ctl, &ids, &out_root, anchor_wave)?;
+
     tracing::info!("resolve complete: {grand_total} rows, {grand_dangling} dangling");
     Ok(())
 }
 
 /// Split one resolved partition file into load batches.
-fn register_chunks(
+pub(crate) fn register_chunks(
     cfg: &Config,
     ctl: &Control,
     rel_type: &str,
@@ -245,6 +250,45 @@ fn register_chunks(
     }
     if rows > 0 {
         put(cfg, ctl, &entity, file, start, offset, rows, wave, partition)?;
+    }
+    Ok(())
+}
+
+/// Register anchor rows. One row per owner and one statement per batch, so
+/// these are deliberately small — `rel_batch_rows` would make a single
+/// transaction hold thousands of pointer moves.
+pub(crate) fn register_anchor_chunks(
+    cfg: &Config,
+    ctl: &Control,
+    entity: &str,
+    file: &str,
+    wave: i64,
+    partition: i64,
+) -> Result<()> {
+    use std::io::{BufRead, BufReader};
+    let mut reader = BufReader::with_capacity(1 << 20, File::open(file)?);
+    let cap = cfg.batching.rel_batch_rows.min(500);
+    let (mut offset, mut start, mut rows) = (0u64, 0u64, 0i64);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        offset += n as u64;
+        if line.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        rows += 1;
+        if rows as usize >= cap {
+            put(cfg, ctl, entity, file, start, offset, rows, wave, partition)?;
+            start = offset;
+            rows = 0;
+        }
+    }
+    if rows > 0 {
+        put(cfg, ctl, entity, file, start, offset, rows, wave, partition)?;
     }
     Ok(())
 }
@@ -301,7 +345,7 @@ fn build_owner_map(cfg: &Config) -> Result<HashMap<String, String>> {
     Ok(map)
 }
 
-fn hash64(s: &str) -> u64 {
+pub(crate) fn hash64(s: &str) -> u64 {
     let h = blake3::hash(s.as_bytes());
     u64::from_le_bytes(h.as_bytes()[..8].try_into().unwrap())
 }

@@ -184,6 +184,76 @@ fn feed_keys(
         }
     }
 
+    // A chain member's `owner_field` is a reference too, and an easy one to
+    // miss: no relationship row mentions the owner, so without this the owner
+    // never enters the id map and every chain is silently left unlinked.
+    // Observed exactly that — 40 new Day nodes loaded with no NEXT_DAY and no
+    // LATEST_DAY move, because their Customers were not in the feed.
+    for src in &cfg.nodes {
+        let (Some(of), Some(nd)) = (&src.owner_field, model.node(&src.label)) else {
+            continue;
+        };
+        let Some(owner_label) = nd.owner.as_ref().map(|o| o.from.clone()) else {
+            continue;
+        };
+        let Some(osrc) = cfg.nodes.iter().find(|n| n.label == owner_label) else {
+            continue;
+        };
+        if !resolvable(osrc, model) {
+            continue;
+        }
+        let (Some(opk), Some(otmpl)) = (&osrc.pk_field, &osrc.surrogate_template) else {
+            continue;
+        };
+        // Owners whose own node rows are in this feed are already collected
+        // above, with their real pk straight off the row — nothing to recover.
+        // Only owners referenced *solely* as a surrogate need the template.
+        let already = want.get(&owner_label).cloned().unwrap_or_default();
+        let mut seen: BTreeMap<String, String> = BTreeMap::new();
+        let mut uninvertible: Option<String> = None;
+        let mut tried = false;
+        for f in cfg.expand(&src.files)? {
+            let file = f.to_string_lossy().to_string();
+            let len = std::fs::metadata(&f)?.len();
+            for row in crate::scan::read_chunk(&file, 0, len)? {
+                let Some(ok) = row.get(of).and_then(|v| v.as_str()) else { continue };
+                if already.contains_key(ok) || seen.contains_key(ok) {
+                    continue;
+                }
+                tried = true;
+                match invert(otmpl, ok)
+                    .and_then(|kv| kv.into_iter().find(|(n, _)| n == opk).map(|(_, v)| v))
+                {
+                    Some(v) => {
+                        seen.insert(ok.to_string(), v);
+                    }
+                    None => {
+                        uninvertible.get_or_insert_with(|| ok.to_string());
+                    }
+                }
+            }
+        }
+        // An owner arrives as a bare surrogate — there is no row carrying its
+        // properties — so the template is the only route to a value the
+        // database can be searched on. If it does not contain the pk, every
+        // owner silently goes unresolved.
+        if tried && seen.is_empty() {
+            let ex = uninvertible.unwrap_or_default();
+            return Err(anyhow!(
+                "{}: cannot recover `{opk}` from owner surrogate \"{ex}\" in \
+                 `{of}` using surrogate_template \"{otmpl}\".\n\
+                 An owner is referenced by surrogate alone, so the template has to \
+                 yield something the database can be searched on. Either make the \
+                 surrogate derivable from the real key (pk_field = \"{opk}\", \
+                 surrogate_template = \"<prefix>-{{{opk}}}\"), or store the \
+                 surrogate on the node (store_key = true) and set \
+                 pk_field = \"nodeKey\".",
+                src.label
+            ));
+        }
+        want.entry(owner_label).or_default().extend(seen);
+    }
+
     // Relationship endpoints: the feed references them by surrogate only, so
     // the label comes from the model and the pk from inverting the template.
     let by_label: BTreeMap<&str, &crate::config::NodeSrc> =
@@ -219,7 +289,7 @@ fn feed_keys(
 }
 
 pub async fn sync_ids(cfg: &Config, full: bool) -> Result<()> {
-    if !cfg.day1.enabled {
+    if !cfg.incremental.enabled {
         return Err(anyhow!(
             "sync-ids is a Day-1 operation; set [day1] enabled = true to use it"
         ));
@@ -375,7 +445,7 @@ pub async fn sync_ids(cfg: &Config, full: bool) -> Result<()> {
 ///
 /// So sample the input and insist that a reasonable share of keys resolve.
 pub fn validate_surrogates(cfg: &Config, ids: &MemoryResolver) -> Result<()> {
-    if !cfg.day1.enabled || !cfg.day1.validate_surrogates {
+    if !cfg.incremental.enabled || !cfg.incremental.validate_surrogates {
         return Ok(());
     }
     for src in &cfg.nodes {
@@ -421,7 +491,7 @@ pub fn validate_surrogates(cfg: &Config, ids: &MemoryResolver) -> Result<()> {
 /// since been reused points at the wrong nodes, and relationships get attached
 /// to them without any error. Cheap check, unbounded downside.
 pub fn require_fresh_sync(cfg: &Config) -> Result<()> {
-    if !cfg.day1.enabled || !cfg.day1.require_sync {
+    if !cfg.incremental.enabled || !cfg.incremental.require_sync {
         return Ok(());
     }
     let ctl = Control::open(&cfg.path(&cfg.storage.control_db))?;
@@ -484,7 +554,7 @@ async fn sync_from_feed(
         ));
     }
 
-    let batch = cfg.day1.sync_batch_rows.max(1);
+    let batch = cfg.incremental.sync_batch_rows.max(1);
     let mut grand = 0usize;
 
     for (label, keys) in &want {
@@ -525,7 +595,7 @@ async fn sync_from_feed(
                 format!("{referenced} of {total} nodes referenced")
             };
             tracing::info!("{label}: scanning the label ({why})");
-            let n = scan_label(neo, src, ids).await?;
+            let n = scan_label(neo, src, ids, keys).await?;
             tracing::info!("{label}: {n} of {referenced} referenced keys already exist");
             grand += n;
             continue;
@@ -581,7 +651,7 @@ async fn sync_from_feed(
     tracing::info!(
         "sync complete: {referenced} keys referenced by the feed, {grand} already \
          in the database, {} new",
-        referenced - grand
+        referenced.saturating_sub(grand)
     );
     Ok(())
 }
@@ -593,6 +663,7 @@ async fn scan_label(
     neo: &Neo,
     src: &NodeSrc,
     ids: &Arc<Mutex<MemoryResolver>>,
+    wanted: &BTreeMap<String, String>,
 ) -> Result<usize> {
     let tmpl = src.surrogate_template.as_ref().unwrap();
     let pk = src.pk_field.as_ref().unwrap();
@@ -632,7 +703,12 @@ async fn scan_label(
         }
         if let Some(key) = render(tmpl, &m) {
             ids.lock().unwrap().put_existing(&key, &eid);
-            found += 1;
+            // Every node of the label goes into the map — it is already read —
+            // but only the ones the feed asked about count as "found", or the
+            // summary reports more hits than there were references.
+            if wanted.contains_key(&key) {
+                found += 1;
+            }
         }
     }
     Ok(found)

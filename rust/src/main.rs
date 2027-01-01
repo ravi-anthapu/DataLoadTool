@@ -3,10 +3,11 @@
 //! See ../PLAN.md for the full design. This binary implements the Day-0 vertical slice:
 //! scan -> node load (exactly-once) -> resolve -> relationship load -> verify -> finalize.
 
+mod chain;
 mod config;
 mod control;
 mod datagen;
-mod day1;
+mod incremental;
 mod doctor;
 mod idmap;
 mod model;
@@ -170,7 +171,7 @@ async fn main() -> Result<()> {
         Command::LoadRels => rels::run(&cfg).await,
         Command::Plan => planner::show(&cfg),
         Command::RunRecord => record::run(&cfg),
-        Command::SyncIds { full } => day1::sync_ids(&cfg, full).await,
+        Command::SyncIds { full } => incremental::sync_ids(&cfg, full).await,
         Command::Verify => verify::run(&cfg).await,
         Command::Finalize { create_indexes } => verify::finalize(&cfg, create_indexes).await,
         Command::Reset { yes } => verify::reset(&cfg, yes).await,

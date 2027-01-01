@@ -18,6 +18,13 @@ data model.
 
 ---
 
+## Input formats
+
+What ETL has to produce depends on the shape of the model: directly-connected entities
+are flat rows, timelines are not. [`INPUT-FORMATS.md`](INPUT-FORMATS.md) specifies both,
+with the reasoning for why a chain cannot be fed as relationship rows on an incremental
+load.
+
 ## The problem
 
 Loading a billion nodes and several billion relationships into Neo4j runs into three
